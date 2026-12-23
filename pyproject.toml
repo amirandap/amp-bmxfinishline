@@ -1,36 +1,42 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "grassroot-finishline-backend"
 version = "1.0.0"
 description = "Bicycle race finish-line detection backend with OCR bib reading"
+readme = "README.md"
 requires-python = ">=3.11"
-dependencies = [
-    "fastapi>=0.104.0",
-    "uvicorn[standard]>=0.24.0",
-    "sqlalchemy>=2.0",
-    "alembic>=1.13",
-    "pydantic>=2.5",
-    "pydantic-settings>=2.1",
-    "pyyaml>=6.0",
-    "opencv-python-headless>=4.8",
-    "ultralytics>=8.1",
-    "paddleocr>=2.7",
-    "paddlepaddle>=2.5",
-    "numpy>=1.26",
-    "Pillow>=10.0",
-    "python-multipart>=0.0.6",
-    "aiosqlite>=0.19",
-    "psycopg2-binary>=2.9;extra=='postgres'",
-]
+dynamic = ["dependencies", "optional-dependencies"]
 
-[project.optional-dependencies]
-postgres = ["psycopg2-binary>=2.9"]
-easyocr = ["easyocr>=1.7"]
-dev = ["pytest>=7.4", "httpx>=0.25", "pytest-asyncio>=0.23"]
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements/core.txt", "requirements/ml.txt"] }
+
+[tool.setuptools.dynamic.optional-dependencies]
+dev = { file = ["requirements/dev.txt"] }
+postgres = { file = ["requirements/postgres.txt"] }
+paddle = { file = ["requirements/paddle.txt"] }
+
+# The repo has several top-level folders (data, migrations, tests...); only app is the package.
+# Install with `pip install -e .`: config.yaml, migrations and the UI build stay in the checkout.
+[tool.setuptools.packages.find]
+include = ["app", "app.*"]
+namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "B"]
+ignore = [
+    "B008",  # Depends() / File() in argument defaults is how FastAPI works
+    "B904",  # HTTPException raised from an except block needs no cause
+    "B905",  # zip() without strict=
+]

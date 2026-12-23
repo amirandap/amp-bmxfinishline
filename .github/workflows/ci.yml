@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/ruff-action@v3
+        with:
+          args: check --output-format=github
+
+  test:
+    name: test (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements/*.txt
+      # No requirements/ml.txt: the tests fake the detector and OCR, so torch is not needed
+      - run: pip install -r requirements/core.txt -r requirements/dev.txt
+      - run: python -m pytest
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: app/frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: finishline
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Set the owner of ./data
+        run: printf 'APP_UID=%s\nAPP_GID=%s\n' "$(id -u)" "$(id -g)" > .env
+      # --wait fails unless every healthcheck passes, which includes the migrations
+      - name: Start with SQLite and serve the UI
+        run: |
+          docker compose up -d --no-build --wait --wait-timeout 120
+          curl -fsS http://localhost:8000/health/ready
+          curl -fsS http://localhost:8000/ | grep -qi '<script'
+          docker compose down
+      - name: Start with PostgreSQL and write to it
+        env:
+          COMPOSE_FILE: docker-compose.yml:docker-compose.postgres.yml
+        run: |
+          docker compose up -d --no-build --wait --wait-timeout 120
+          curl -fsS http://localhost:8000/health/ready
+          curl -fsS --json '{"name": "CI"}' http://localhost:8000/races
+          docker compose down
+      - name: Show the logs
+        if: failure()
+        env:
+          COMPOSE_FILE: docker-compose.yml:docker-compose.postgres.yml
+        run: docker compose logs

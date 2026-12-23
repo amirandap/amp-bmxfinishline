@@ -1,31 +1,32 @@
-version: "3.9"
+# SQLite (default):  docker compose up --build
+# PostgreSQL:        docker compose -f docker-compose.yml -f docker-compose.postgres.yml up --build
+#
+# Settings: edit config.yaml, or copy .env.example to .env. The last section of
+# .env.example has the options that only affect Docker.
 
 services:
   backend:
-    build: .
+    image: finishline
+    build:
+      context: .
+      args:
+        TORCH_INDEX: ${TORCH_INDEX:-https://download.pytorch.org/whl/cpu}
+    # Must be able to write to ./data. The first user on most Linux machines is 1000.
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
     ports:
-      - "8000:8000"
+      - "${APP_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
     volumes:
       - ./data:/app/data
       - ./config.yaml:/app/config.yaml:ro
-    environment:
-      - FINISHLINE_CONFIG=config.yaml
-    # Uncomment and set DATABASE_URL to use Postgres instead of SQLite:
-    # environment:
-    #   - DATABASE_URL=postgresql://finishline:finishline@postgres:5432/finishline
-    depends_on: []
+      # Starts with yolov8n and the EasyOCR models from the image. To keep another YOLO
+      # model here, use its full path in yolo.model: /models/weights/yolov8s.pt
+      - models:/models
 
-  # Optional Postgres service – uncomment to use
-  # postgres:
-  #   image: postgres:16-alpine
-  #   environment:
-  #     POSTGRES_USER: finishline
-  #     POSTGRES_PASSWORD: finishline
-  #     POSTGRES_DB: finishline
-  #   ports:
-  #     - "5432:5432"
-  #   volumes:
-  #     - pgdata:/var/lib/postgresql/data
-
-# volumes:
-#   pgdata:
+volumes:
+  models:

@@ -1,0 +1,29 @@
+# Adds PostgreSQL and points the app at it. Use together with docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up --build
+
+services:
+  backend:
+    environment:
+      # Letters and digits only in POSTGRES_PASSWORD, or it has to be URL-encoded.
+      DATABASE_URL: postgresql://finishline:${POSTGRES_PASSWORD:-finishline}@postgres:5432/finishline
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: finishline
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-finishline}
+      POSTGRES_DB: finishline
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U finishline -d finishline"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  pgdata:

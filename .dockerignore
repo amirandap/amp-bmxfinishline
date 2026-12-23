@@ -1,0 +1,17 @@
+# Allow-list: a new top-level folder stays out of the image until it is added here.
+*
+!app
+!migrations
+!scripts
+!requirements
+!requirements.txt
+!alembic.ini
+!config.yaml
+!demo.html
+
+**/__pycache__
+**/*.py[cod]
+**/node_modules
+app/frontend/dist
+**/.env*
+**/.DS_Store
