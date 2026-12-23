@@ -95,6 +95,7 @@ def export_csv(race_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/export.json")
-def export_json(race_id: str, db: Session = Depends(get_db)):
+def export_json(race_id: str, response: Response, db: Session = Depends(get_db)):
     race = get_race_or_404(db, race_id)
+    response.headers.update(_attachment(race, "json"))
     return {"race_id": race.id, "race_name": race.name, "results": _results(db, race)}

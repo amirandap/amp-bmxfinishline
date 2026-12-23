@@ -53,6 +53,11 @@ export class CalibrationEditor {
     this.draw();
   }
 
+  /** Changes whenever someone draws, picks a tool or undoes, so late results can be dropped. */
+  get fingerprint() {
+    return JSON.stringify([this.shapes, this.tool, this.draft, this.drag !== null]);
+  }
+
   /** Replace everything, e.g. for another race. Clears undo. */
   load(shapes) {
     this.shapes = cloneShapes(shapes);

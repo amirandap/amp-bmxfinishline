@@ -3,17 +3,20 @@
 import { arrivalPath, isStale, mediaUrl, raceApi } from './api.js';
 import { $, h, icon, openDialog, toast } from './dom.js';
 import { STATUS_LABELS, formatGap, formatPercent, formatTime, parseTime, plural } from './format.js';
-import { duplicateBibs, moveItem, needsReview, sortArrivals, upsertArrival } from './results.js';
+import { duplicateBibs, inOrder, moveItem, needsReview, patchArrival, sortArrivals, upsertArrival } from './results.js';
 import { goTo } from './steps.js';
 import { emit, isActive, on, store } from './store.js';
+import { anyPending, enqueue, pendingWrites, writeCount, writesSettled } from './writes.js';
 
 let filter = 'all';
 let picked = [];
 let request = 0;
+let latestLoad;
 let rowCache = new Map();
 let dragging = null;
 let reloadTimer;
-let saving = Promise.resolve();
+/** Ids as the server last listed them, to go back to when a new order can't be saved. */
+let serverOrder = [];
 
 export function setupBoard() {
   const board = $('#board');
@@ -25,13 +28,19 @@ export function setupBoard() {
   $('#filter').addEventListener('change', (e) => setFilter(e.target.value));
   $('#merge').addEventListener('click', mergePicked);
   $('#merge-clear').addEventListener('click', clearPicks);
+  // Not a submit button: Enter in the plate field has to mean "Merge".
+  $('#merge-cancel').addEventListener('click', () => $('#merge-dialog').close());
   setupAddRider();
+  window.addEventListener('beforeunload', (e) => {
+    if (anyPending()) e.preventDefault();
+  });
 
   on('select', () => {
     store.arrivals = [];
     store.arrivalsLoaded = false;
     store.selectedId = null;
     picked = [];
+    serverOrder = [];
     filter = 'all';
     rowCache = new Map();
     request++;
@@ -53,18 +62,48 @@ export function setArrivals(list) {
   emit('arrivals');
 }
 
-/** Returns false when a newer load, or another race, overtook this one. */
-export async function loadArrivals() {
+/**
+ * Resolves to whether the list on screen is now the server's. A load overtaken by a newer
+ * one answers with that one's outcome.
+ */
+export function loadArrivals() {
+  latestLoad = load();
+  return latestLoad;
+}
+
+/**
+ * What is on screen runs ahead of the server while changes are being saved, so this waits
+ * for them: an answer from before a change would put the old order back.
+ */
+async function load() {
+  const { session } = store;
+  if (!session) return false;
   const mine = ++request;
+  const overtaken = () => (session === store.session ? latestLoad : false);
   try {
-    const list = await raceApi('GET', '/arrivals');
-    if (mine !== request) return false;
+    let list;
+    let changes;
+    do {
+      await writesSettled(session.id);
+      if (mine !== request) return overtaken();
+      changes = writeCount(session.id);
+      list = await raceApi('GET', '/arrivals');
+      if (mine !== request) return overtaken();
+    } while (changes !== writeCount(session.id));
+    serverOrder = list.map((a) => a.id);
     setArrivals(list);
     return true;
   } catch (error) {
-    if (!isStale(error)) toast(`Couldn’t load the riders. ${error.message}`, 'error');
+    if (isStale(error)) return false;
+    if (error.status === 404) emit('gone');
+    else toast(`Couldn’t load the riders. ${error.message}`, 'error');
     return false;
   }
+}
+
+/** Show a change to one rider before the server has it. */
+export function showChange(id, fields) {
+  if (store.arrivals.some((a) => a.id === id)) setArrivals(patchArrival(store.arrivals, id, fields));
 }
 
 /** A rider pushed over the socket: show it now, then fetch the exact order in the background. */
@@ -72,13 +111,6 @@ export function arrivalPushed(arrival) {
   setArrivals(upsertArrival(store.arrivals, arrival));
   clearTimeout(reloadTimer);
   reloadTimer = setTimeout(loadArrivals, 800);
-}
-
-/** Writes go out one at a time, so quick clicks reach the server in the order they were made. */
-export function enqueue(task) {
-  const run = saving.then(task);
-  saving = run.catch(() => {});
-  return run;
 }
 
 // ── Rendering ───────────────────────────────────────────────────────
@@ -198,22 +230,17 @@ export function openArrival(id) {
 
 async function reorder(from, to) {
   if (from === to || from < 0 || to < 0 || to >= store.arrivals.length) return;
-  const { session } = store;
-  const next = moveItem(store.arrivals, from, to).map((a, i) => ({ ...a, effective_position: i + 1 }));
-  const mine = ++request;
-  setArrivals(next);
+  const ids = moveItem(store.arrivals, from, to).map((a) => a.id);
+  setArrivals(inOrder(store.arrivals, ids));
   try {
-    await enqueue(async () => {
-      if (session !== store.session) return;
-      const list = await raceApi('POST', '/arrivals/reorder', { arrival_ids_in_order: next.map((a) => a.id) });
-      // A later move is already on screen: its own answer will settle the order.
-      if (mine === request) setArrivals(list);
-    });
+    await enqueue((call) => call('POST', '/arrivals/reorder', { arrival_ids_in_order: ids }), 'The new order wasn’t saved.');
   } catch (error) {
     if (isStale(error)) return;
     toast(`The order wasn’t saved. ${error.message}`, 'error');
-    loadArrivals();
+    // A later move that is still on its way carries the whole order with it.
+    if (!pendingWrites(store.race.id)) setArrivals(inOrder(store.arrivals, serverOrder));
   }
+  loadArrivals();
 }
 
 /** Pointer-based, so it works with a finger as well (HTML drag and drop doesn't). */
@@ -330,8 +357,11 @@ async function mergePicked() {
   if ((await openDialog($('#merge-dialog'))) !== 'ok') return;
   const keepId = $('#merge-options input:checked').value;
   const mergeId = pair.find((a) => a.id !== keepId).id;
+  const bib = bibInput.value.trim();
   try {
-    await enqueue(() => raceApi('POST', '/arrivals/merge', { keep_id: keepId, merge_id: mergeId, bib: bibInput.value.trim() || null }));
+    await enqueue(async (call) => {
+      await call('POST', '/arrivals/merge', { keep_id: keepId, merge_id: mergeId, bib });
+    }, 'Two riders weren’t merged.');
     picked = [];
     if (store.selectedId === mergeId) openArrival(null);
     toast('Merged into one rider', 'success');
@@ -394,12 +424,14 @@ function setupAddRider() {
     e.submitter.disabled = true;
     try {
       const bib = $('#add-bib').value.trim();
-      const added = await enqueue(() => raceApi('POST', '/arrivals', { bib: bib || null, timestamp_ms: ms }));
+      const added = await enqueue(
+        (call) => call('POST', '/arrivals', { bib: bib || null, timestamp_ms: ms }),
+        `The rider at ${formatTime(ms)} wasn’t added.`);
       dialog.close();
       setFilter('all');
       await loadArrivals();
       const position = store.arrivals.findIndex((a) => a.id === added.id) + 1;
-      toast(`Added at position ${position} of ${plural(store.arrivals.length, 'rider')}`, 'success');
+      toast(position ? `Added at position ${position} of ${plural(store.arrivals.length, 'rider')}` : 'Rider added', 'success');
     } catch (error) {
       if (isStale(error)) return;
       problem.textContent = error.message;

@@ -1,14 +1,15 @@
 // Process step: start, stop, progress.
 
-import { api, isStale, raceApi } from './api.js';
+import { api, isStale } from './api.js';
 import { loadArrivals } from './board.js';
-import { isCalibrated, saveCalibration } from './calibration.js';
+import { calibrationSizeProblem, isCalibrated, saveCalibration } from './calibration.js';
 import { $, confirmDialog, h, toast } from './dom.js';
 import { formatDuration, formatTime, plural } from './format.js';
-import { statusNews } from './results.js';
+import { rerunEffect, statusNews } from './results.js';
 import { goTo } from './steps.js';
 import { emit, isActive, on, store } from './store.js';
 import { currentSource, refreshRace } from './video.js';
+import { raceWrite } from './writes.js';
 
 const STATE_TEXT = {
   running: 'Looking for riders…',
@@ -91,6 +92,13 @@ async function start() {
       action: 'Start anyway',
     });
     if (!go) return;
+  } else if (calibrationSizeProblem()) {
+    const go = await confirmDialog({
+      title: 'Start with a calibration for another video?',
+      body: `${calibrationSizeProblem()} Crossings will be wrong or missed if it doesn’t fit.`,
+      action: 'Start anyway',
+    });
+    if (!go) return;
   }
   const reset = store.arrivals.length > 0 && $('#run-reset').checked;
   if (store.arrivals.length && !(await confirmRerun(reset))) return;
@@ -102,7 +110,9 @@ async function start() {
   $('#start').disabled = true;
   try {
     const before = version;
-    const status = await raceApi('POST', '/process/start', { input_type: source.type, input: source.input, options });
+    const status = await raceWrite(
+      (call) => call('POST', '/process/start', { input_type: source.type, input: source.input, options }),
+      'Processing didn’t start.');
     if (version === before) applyStatus(status);
     if (reset) loadArrivals();
     refreshRace();
@@ -115,11 +125,11 @@ async function start() {
 
 /** Rows that survive a second run are detected again: say so before, not after. */
 function confirmRerun(reset) {
-  const kept = reset ? store.arrivals.filter((a) => a.status === 'MANUAL_OK').length : store.arrivals.length;
-  const dropped = store.arrivals.length - kept;
+  const { kept, replaced } = rerunEffect(store.arrivals, reset);
+  const who = reset ? ' you added or corrected' : '';
   const body = [
-    dropped && `${plural(dropped, 'automatic result is', 'automatic results are')} replaced.`,
-    kept && `${plural(kept, 'rider stays', 'riders stay')} in the list and will be found again, so expect duplicates. Afterwards, tick both rows in Review and choose “Merge into one”.`,
+    replaced && `${plural(replaced, 'automatic result is', 'automatic results are')} replaced.`,
+    kept && `${plural(kept, `rider${who} stays`, `riders${who} stay`)} in the list and may be found again as ${kept === 1 ? 'a duplicate' : 'duplicates'}. Afterwards, tick both rows in Review and choose “Merge into one”.`,
   ].filter(Boolean).join(' ');
   return confirmDialog({ title: 'Process this race again?', body, action: 'Process again' });
 }
@@ -128,7 +138,7 @@ async function stop() {
   $('#stop').disabled = true;
   try {
     const before = version;
-    const status = await raceApi('POST', '/process/stop');
+    const status = await raceWrite((call) => call('POST', '/process/stop'), 'Processing didn’t stop.');
     if (version === before) applyStatus(status);
   } catch (error) {
     if (!isStale(error)) toast(`Couldn’t stop. ${error.message}`, 'error');
@@ -144,7 +154,7 @@ function render() {
   const source = currentSource();
 
   $('#run-source').replaceChildren(source ? source.label : 'None yet');
-  $('#run-calibration').textContent = store.calibrationDirty ? 'Changed but not saved' : isCalibrated() ? 'Saved' : 'Not set: placeholder in the middle of the picture';
+  $('#run-calibration').textContent = store.calibrationDirty ? 'Changed but not saved' : !isCalibrated() ? 'Not set: placeholder in the middle of the picture' : calibrationSizeProblem() ? 'Saved for another video size' : 'Saved';
   $('#start').hidden = active;
   $('#start').textContent = store.arrivals.length ? 'Process again' : 'Start processing';
   $('#stop').hidden = !active;
@@ -163,6 +173,10 @@ function render() {
   else bar.removeAttribute('value');
   $('#run-eta').textContent = timeLeft(frames, total);
   $('#camera-warning').hidden = !store.status.camera_moved;
+  // A run can carry on, or end well, with something to say: only the error state is a failure.
+  const failed = state === 'error';
+  $('#run-error').className = `callout ${failed ? 'error' : 'warn'}`;
+  $('#run-error').setAttribute('role', failed ? 'alert' : 'status');
   $('#run-error').hidden = !error;
   $('#run-error').textContent = error ?? '';
 

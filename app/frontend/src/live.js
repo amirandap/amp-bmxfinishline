@@ -5,6 +5,7 @@ import { arrivalPushed, loadArrivals } from './board.js';
 import { $ } from './dom.js';
 import { applyError, applyStatus } from './process.js';
 import { arrivalFromMessage, reconnectDelay } from './results.js';
+import { refreshRaces } from './races.js';
 import { emit, on, store } from './store.js';
 
 const PING_MS = 25_000;
@@ -14,6 +15,8 @@ const RACE_GONE = 4404;
 
 let socket = null;
 let attempt = 0;
+/** Nothing can have been missed before the first connection to a race. */
+let firstTry = true;
 let retryTimer;
 let pollTimer = null;
 let pingTimer;
@@ -24,12 +27,15 @@ export function setupLive() {
   on('select', () => {
     disconnect();
     attempt = 0;
+    firstTry = true;
     if (store.session) connect();
     else showConnection('');
   });
   // Phones drop the socket when locked: reconnect at once instead of waiting out the backoff.
   const wake = () => {
-    if (!store.session || document.hidden || socket?.readyState === WebSocket.OPEN) return;
+    if (!store.session || document.hidden) return;
+    // After a sleep a socket can still look open though nothing comes through any more.
+    if (socket?.readyState === WebSocket.OPEN && Date.now() - lastMessageAt < SILENCE_MS) return;
     attempt = 0;
     connect();
   };
@@ -49,7 +55,6 @@ function connect() {
   const ws = new WebSocket(socketUrl(id));
   socket = ws;
   let settled = false;
-  const reconnecting = attempt > 0;
 
   ws.addEventListener('open', () => {
     if (ws !== socket) return;
@@ -58,10 +63,16 @@ function connect() {
     stopPolling();
     showConnection('live');
     // Whatever happened while we were away was not pushed to us.
-    if (reconnecting) loadArrivals();
+    if (!firstTry) {
+      loadArrivals();
+      refreshRaces();
+    }
+    firstTry = false;
     pingTimer = setInterval(() => {
       if (Date.now() - lastMessageAt > SILENCE_MS) lost();
       else if (ws.readyState === WebSocket.OPEN) ws.send('ping');
+      // The socket doesn't say when someone deletes the race, or changes its video, elsewhere.
+      if (!document.hidden) refreshRaces();
     }, PING_MS);
   });
 
@@ -89,9 +100,9 @@ function connect() {
   function lost(event) {
     if (settled || ws !== socket) return;
     settled = true;
+    firstTry = false;
     closeSocket();
     if (event?.code === RACE_GONE) {
-      disconnect();
       emit('gone');
       return;
     }
@@ -137,7 +148,9 @@ async function poll() {
     }
     showConnection('polling');
   } catch (error) {
-    if (!isStale(error)) showConnection('offline');
+    if (isStale(error)) return;
+    if (error.status === 404) emit('gone');
+    else showConnection('offline');
   }
 }
 

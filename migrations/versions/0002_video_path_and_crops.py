@@ -1,4 +1,7 @@
-"""races.video_path, arrivals.bib_crop_path and arrivals.bbox
+"""Video path, calibration size, bib crops and the edited flag
+
+races: video_path, calibration_size
+arrivals: bib_crop_path, bbox, edited
 
 Revision ID: 0002
 Revises: 0001
@@ -30,16 +33,28 @@ def _add_missing(table: str, columns: list[sa.Column]) -> None:
 
 
 def upgrade() -> None:
-    _add_missing("races", [sa.Column("video_path", sa.Text(), nullable=True)])
+    _add_missing("races", [
+        sa.Column("video_path", sa.Text(), nullable=True),
+        sa.Column("calibration_size", sa.JSON(), nullable=True),
+    ])
     _add_missing("arrivals", [
         sa.Column("bib_crop_path", sa.Text(), nullable=True),
         sa.Column("bbox", sa.JSON(), nullable=True),
+        sa.Column("edited", sa.Boolean(), nullable=False, server_default=sa.false()),
     ])
+    # Re-processing deletes rows nobody edited, so mark the work people already did
+    op.execute(
+        "UPDATE arrivals SET edited = true WHERE status = 'MANUAL_OK' OR id IN "
+        "(SELECT arrival_id FROM audit_logs WHERE action IN ('patch_arrival', 'merge'))"
+    )
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("arrivals") as batch:
-        batch.drop_column("bbox")
-        batch.drop_column("bib_crop_path")
-    with op.batch_alter_table("races") as batch:
-        batch.drop_column("video_path")
+    # Not batch_alter_table: on SQLite that drops and recreates the table, which the
+    # foreign keys forbid as soon as a race has arrivals.  DROP COLUMN needs SQLite 3.35.
+    for table, columns in (
+        ("arrivals", ("edited", "bbox", "bib_crop_path")),
+        ("races", ("calibration_size", "video_path")),
+    ):
+        for column in columns:
+            op.drop_column(table, column)

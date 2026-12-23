@@ -1,16 +1,17 @@
 // Calibrate step: loads the frame, talks to the API, tracks unsaved changes.
 
 import { raceApi, isStale } from './api.js';
-import { $, toast } from './dom.js';
+import { $, h, toast } from './dom.js';
 import { CalibrationEditor } from './editor.js';
 import { formatTime, parseTime } from './format.js';
 import {
-  defaultShapes, emptyShapes, fullFrame, isOutside, missingShapes, placeholderSize,
-  sameShapes, shapesFromApi, shapesFromJson, shapesToApi,
+  defaultShapes, emptyShapes, fullFrame, isOtherSize, isOutside, missingShapes, placeholderSize,
+  sameAspect, sameShapes, scaleShapes, shapesFromApi, shapesFromJson, shapesToApi,
 } from './geometry.js';
 import { recall, remember } from './memory.js';
 import { goTo } from './steps.js';
 import { emit, isActive, on, store } from './store.js';
+import { raceWrite } from './writes.js';
 
 const HINTS = {
   none: 'Drag the round handles to adjust, or pick a tool to draw again.',
@@ -26,12 +27,24 @@ let frameTime = 0;
 let frameRequest = 0;
 /** Set after a first upload: suggest a line as soon as the new frame is in. */
 let suggestWhenReady = false;
+/** Size of the video or stream, once known. A still picture can have any size. */
+let videoSize = null;
+/** The frame being fetched, if any. */
+let loading = null;
 
 export const isCalibrated = () => {
   if (!store.race) return false;
   return !placeholderSize(shapesFromApi(store.calibration)) && Boolean(store.calibration?.finish_line)
     || Boolean(recall(store.race.id).calibrated);
 };
+
+/** What is wrong with the saved calibration for the current video, or null. */
+export function calibrationSizeProblem() {
+  if (!videoSize || !isOtherSize(saved, videoSize)) return null;
+  return `The calibration was made on a ${dimensions(saved.size)} picture, but this video is ${dimensions(videoSize)}.`;
+}
+
+const dimensions = ({ width, height }) => `${width} × ${height}`;
 
 export function setupCalibration() {
   editor = new CalibrationEditor($('#calib-canvas'), { onChange: changed, onTool: renderTool });
@@ -83,36 +96,29 @@ export function setupCalibration() {
   });
 
   on('select', () => {
-    if (!store.session) return;
-    resetView();
-    loadCalibration();
+    if (store.session) resetView();
   });
+  // The video was replaced from another device.
+  on('video', () => loadFrame(0));
   on('step', () => editor.draw());
 }
 
 function resetView() {
   suggestWhenReady = false;
+  videoSize = null;
   frameTime = 0;
   $('#calib-detect').disabled = false;
   $('#frame-time').value = formatTime(0);
-  // The race list already carries the calibration; the request below refreshes it.
+  // The race list already carries the calibration; showRace() brings the latest.
   store.calibration = store.race;
   saved = shapesFromApi(store.race);
-  editor.setFrame(null, placeholderSize(saved) ?? { width: 1280, height: 720 });
+  editor.setFrame(null, placeholderSize(saved) ?? saved.size ?? { width: 1280, height: 720 });
   editor.load(saved);
   changed();
 }
 
-async function loadCalibration() {
-  try {
-    setCalibration(await raceApi('GET', '/calibration'));
-    await loadFrame(0);
-  } catch (error) {
-    if (!isStale(error)) toast(`Couldn’t load the calibration. ${error.message}`, 'error');
-  }
-}
-
-function setCalibration(calibration) {
+/** Show the race as the server has it now; the list it was picked from may be old. */
+export function showCalibration(calibration) {
   store.calibration = calibration;
   saved = shapesFromApi(calibration);
   editor.load(saved);
@@ -128,15 +134,22 @@ export async function videoChanged() {
   await loadFrame(0);
 }
 
-export async function loadFrame(ms) {
+export function loadFrame(ms) {
+  loading = fetchFrame(ms);
+  return loading;
+}
+
+async function fetchFrame(ms) {
   const request = ++frameRequest;
   if (store.stream) {
     const { width, height } = store.stream;
-    showFrame(null, { width, height });
+    videoSize = { width, height };
+    showFrame(null, videoSize);
     setNotice('A live stream has no frame to show yet. Load a still picture taken by the same camera, under “Exact coordinates and still pictures”.');
     return;
   }
   if (!store.race?.video_path) {
+    videoSize = null;
     editor.setFrame(null, editor.source);
     setNotice('No video yet. Upload one in the Video step and its picture appears here.');
     return;
@@ -153,6 +166,7 @@ export async function loadFrame(ms) {
       height: Number(res.headers.get('X-Frame-Height')) || bitmap.height,
     };
     if (request !== frameRequest) return;
+    videoSize = size;
     frameTime = ms;
     showFrame(bitmap, size);
   } catch (error) {
@@ -177,7 +191,8 @@ function showFrame(bitmap, size) {
     editor.load(defaultShapes(size));
     changed();
   }
-  renderWarnings();
+  changed();
+  emit('calibration');
 }
 
 /** Streams have no file to take a frame from, so let the user bring a picture. */
@@ -188,15 +203,17 @@ async function useStill(e) {
   const { session } = store;
   try {
     const bitmap = await createImageBitmap(file);
+    // The first frame tells the size of the video, which the picture has to be scaled to.
+    await loading;
     if (session !== store.session) return;
     frameRequest++;
-    // The picture only stands in for the video: coordinates keep the video's own size.
-    const size = store.stream ?? (editor.image ? editor.source : bitmap);
-    if (Math.abs(bitmap.width / bitmap.height - size.width / size.height) > 0.02) {
-      toast(`That picture is ${bitmap.width} × ${bitmap.height}, but the video is ${size.width} × ${size.height}. Use one with the same shape.`, 'error');
+    const { width, height } = videoSize ?? bitmap;
+    if (!sameAspect(bitmap, { width, height })) {
+      toast(`That picture is ${dimensions(bitmap)}, but the video is ${dimensions(videoSize)}. Use one with the same shape.`, 'error');
       return;
     }
-    showFrame(bitmap, { width: size.width, height: size.height });
+    // The picture only stands in for the video: coordinates keep the video's own size.
+    showFrame(bitmap, { width, height });
   } catch {
     toast('That file isn’t a picture this browser can open.', 'error');
   }
@@ -217,7 +234,7 @@ function changed() {
   }
   $('#calib-unsaved').hidden = !dirty;
   $('#calib-revert').hidden = !dirty;
-  const settled = !dirty && isCalibrated();
+  const settled = !dirty && isCalibrated() && !(frameKnown() && isOtherSize(saved, editor.source));
   $('#calib-save').hidden = settled;
   $('#calib-continue').hidden = !settled;
   $('#calib-undo').disabled = !editor.canUndo;
@@ -230,14 +247,39 @@ function changed() {
 }
 
 function renderWarnings() {
+  const { text = '', scale = false } = (frameKnown() && warningFor(editor.shapes, editor.source)) || {};
   const warning = $('#calib-warning');
-  const outside = (editor.image || store.stream) && isOutside(editor.shapes, editor.source);
-  warning.hidden = !outside;
-  if (outside) {
-    warning.textContent = `Part of this calibration lies outside the ${editor.source.width} × ${editor.source.height} frame. `
-      + 'It was probably made for another video size. Draw it again before processing.';
+  warning.hidden = !text;
+  // It is announced when it changes, so leave it alone while someone is only drawing.
+  if (warning.dataset.shown !== text + scale) {
+    warning.dataset.shown = text + scale;
+    warning.replaceChildren(h('span', {}, text), ...(scale ? [h('button', {
+      type: 'button', id: 'calib-scale', onclick: () => editor.apply(scaleShapes(editor.shapes, editor.source)),
+    }, 'Scale it to this video')] : []));
   }
-  $('#frame-size').textContent = editor.image || store.stream ? `${editor.source.width} × ${editor.source.height} px` : '';
+  $('#frame-size').textContent = frameKnown() ? `${dimensions(editor.source)} px` : '';
+}
+
+const frameKnown = () => Boolean(editor.image || store.stream);
+
+function warningFor(shapes, frame) {
+  if (isOtherSize(shapes, frame)) {
+    const text = `This calibration was made on a ${dimensions(shapes.size)} picture, but this video is ${dimensions(frame)}.`;
+    if (!sameAspect(shapes.size, frame)) {
+      return { text: `${text} The shape is different too, so draw the line and the track area again.` };
+    }
+    // Once something was redrawn here, scaling would move that as well.
+    return sameShapes(shapes, saved)
+      ? { text, scale: true }
+      : { text: `${text} Check that the line, the track area and the plate zone all fit before you save.` };
+  }
+  if (isOutside(shapes, frame)) {
+    return { text: `Part of this calibration lies outside the ${dimensions(frame)} frame. It was probably made for another video size. Draw it again before processing.` };
+  }
+  if (!videoSize) {
+    return { text: `The size of the video isn’t known yet, so these are pixels of your ${dimensions(frame)} picture. Come back to this step once the video or stream is set.` };
+  }
+  return null;
 }
 
 function renderTool(tool, draftLength) {
@@ -251,7 +293,7 @@ function renderTool(tool, draftLength) {
 
 function applyJson() {
   try {
-    editor.apply(shapesFromJson($('#calib-json').value));
+    editor.apply({ ...shapesFromJson($('#calib-json').value), size: { ...editor.source } });
     toast('Coordinates applied. Save to keep them.');
   } catch (error) {
     toast(error.message, 'error');
@@ -261,16 +303,24 @@ function applyJson() {
 async function autoDetect({ asked }) {
   const button = $('#calib-detect');
   button.disabled = true;
+  const { fingerprint } = editor;
+  const video = store.race.video_path;
   try {
     const found = await raceApi('POST', '/calibration/auto-detect', {
       t_ms: Math.round(frameTime),
-      video_path: store.race.video_path,
+      video_path: video,
       orientation: $('#calib-orientation').value,
       save: false,
     });
     const { line } = shapesFromApi(found);
     if (!line) throw new Error('No line found.');
-    editor.apply({ ...editor.shapes, line });
+    // Someone who started drawing meanwhile knows better than the suggestion.
+    if (editor.fingerprint !== fingerprint || store.race.video_path !== video) {
+      if (asked) toast('The drawing changed meanwhile, so the suggested line wasn’t used.');
+      return;
+    }
+    const shapes = isOtherSize(editor.shapes, editor.source) ? scaleShapes(editor.shapes, editor.source) : editor.shapes;
+    editor.apply({ ...shapes, line });
     toast('Suggested a finish line. Check it, then save.');
   } catch (error) {
     if (isStale(error)) return;
@@ -289,11 +339,20 @@ export async function saveCalibration() {
   const button = $('#calib-save');
   button.disabled = true;
   const { id } = store.race;
+  const size = frameKnown() ? editor.source : editor.shapes.size;
   try {
-    const result = await raceApi('POST', '/calibration', shapesToApi(editor.shapes));
-    remember(id, { calibrated: true });
+    const result = await raceWrite(async (call) => {
+      const answer = await call('POST', '/calibration', {
+        ...shapesToApi(editor.shapes),
+        calibration_size: size && [size.width, size.height],
+      });
+      remember(id, { calibrated: true });
+      return answer;
+    }, 'The calibration wasn’t saved.');
     store.calibration = result;
     saved = shapesFromApi(result);
+    // Saved on this frame: whatever size they came from, they are for this one now.
+    editor.shapes.size = saved.size;
     changed();
     emit('calibration');
     toast(isActive(store.status.state) ? 'Saved. It applies from the next run.' : 'Calibration saved', 'success');

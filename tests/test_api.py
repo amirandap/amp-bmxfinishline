@@ -496,6 +496,70 @@ class TestRaceDetails:
             for model in (Arrival, BibFeedback, AuditLog):
                 assert db.query(model).filter(model.race_id == race_id).count() == 0
 
+    def upload(self, client, race_id, video, name="clip.mp4"):
+        with video.open("rb") as f:
+            return Path(client.post(f"/races/{race_id}/upload", files={"file": (name, f)}).json()["path"])
+
+    def test_delete_keeps_an_upload_another_race_uses(self, client, race_id, make_video):
+        shared, own = (self.upload(client, race_id, make_video(), n) for n in ("shared.mp4", "own.mp4"))
+        aid_file = shared.parents[1] / "run_1" / "frame.jpg"
+        aid_file.parent.mkdir()
+        aid_file.write_bytes(b"x")
+        users = [client.post("/races", json={"name": n}).json()["id"] for n in "ab"]
+        for user in users:
+            assert client.patch(f"/races/{user}", json={"video_path": str(shared)}).status_code == 200
+
+        assert client.delete(f"/races/{race_id}").status_code == 204
+        assert shared.is_file() and not own.exists() and not aid_file.parent.exists()
+        assert client.get(f"/races/{users[0]}/frame").status_code == 200
+
+        # It goes with the last race that needs it
+        client.delete(f"/races/{users[0]}")
+        assert shared.is_file()
+        client.delete(f"/races/{users[1]}")
+        assert not shared.parents[1].exists()
+
+    def test_delete_spares_videos_outside_the_output_folder(self, client, race_id, make_video):
+        video = make_video()
+        client.patch(f"/races/{race_id}", json={"video_path": str(video)})
+        client.delete(f"/races/{race_id}")
+        assert video.is_file()
+
+    def test_patch_video_path(self, client, race_id, make_video, tmp_path):
+        video = make_video()
+        r = client.patch(f"/races/{race_id}", json={"video_path": str(video)})
+        assert (r.status_code, r.json()["video_path"], r.json()["name"]) == (200, str(video), "Race")
+        assert audit_actions(client, race_id)[0] == "set_video"
+        for bad in ({}, {"name": None}, {"video_path": ""}, {"video_path": str(tmp_path / "no.mp4")},
+                    {"video_path": "/etc/passwd"}, {"name": "New", "video_path": "/no.mp4"}):
+            assert client.patch(f"/races/{race_id}", json=bad).status_code == 422, bad
+        assert client.get(f"/races/{race_id}").json()["name"] == "Race"
+
+    def test_calibration_size_follows_the_calibration(self, client, make_video):
+        race = client.post("/races?width=640&height=360", json={"name": "Size"}).json()
+        url = f"/races/{race['id']}/calibration"
+        assert race["calibration_size"] == [640, 360]
+
+        body = dict(TestCalibration.VALID_CALIB, calibration_size=[1920, 1080])
+        assert client.post(url, json=body).json()["calibration_size"] == [1920, 1080]
+        assert client.get(url).json()["calibration_size"] == [1920, 1080]
+        for bad in ([1920], [0, 1080], [1920, 1080, 3]):
+            assert client.post(url, json=dict(body, calibration_size=bad)).status_code == 422
+        assert client.post(url, json=TestCalibration.VALID_CALIB).json()["calibration_size"] is None
+
+        r = client.post(f"{url}/reset?width=1280&height=720")
+        assert r.json()["calibration_size"] == [1280, 720]
+
+        detect = {"video_path": str(make_video()), "expected_y_frac": [0.1, 0.9]}
+        found = client.post(f"{url}/auto-detect", json={**detect, "save": False}).json()
+        assert found["calibration_size"] == [320, 180]
+        assert client.get(url).json()["calibration_size"] == [1280, 720]
+        client.post(f"{url}/auto-detect", json=detect)
+        saved = client.get(url).json()
+        assert saved["calibration_size"] == [320, 180]
+        # The region was drawn on the bigger frame and must not keep those pixels
+        assert saved["roi_polygon"] == [[0, 0], [320, 0], [320, 180], [0, 180]]
+
     def test_delete_waits_for_the_pipeline(self, client, race_id, monkeypatch):
         from app.core import pipeline
 
@@ -551,6 +615,15 @@ class TestFrame:
         image = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
         assert image.shape == (360, 640, 3)
         assert abs(float(image.mean()) - 15 * 8) < 8
+
+    def test_absurd_time_gives_the_last_frame(self, client, race_id, make_video):
+        video = str(make_video())
+        r = client.get(f"/races/{race_id}/frame", params={"path": video, "t_ms": 1e308})
+        assert r.status_code == 200
+        for position in ({"t_ms": 1e308}, {"frame_no": 10**30}):
+            r = client.post(f"/races/{race_id}/calibration/auto-detect", json={
+                "video_path": video, "expected_y_frac": [0.1, 0.9], "save": False, **position})
+            assert r.status_code == 200, r.text
 
     def test_defaults_to_race_video(self, client, race_id, make_video):
         assert client.get(f"/races/{race_id}/frame").status_code == 404
@@ -668,6 +741,8 @@ class TestProcessStart:
             return SimpleNamespace(status=Status(state="running"))
 
         monkeypatch.setattr(processing, "start_pipeline", fake)
+        # Reset looks for the detector, which the test environment may not have
+        monkeypatch.setattr(processing, "find_spec", lambda name: object())
         return calls
 
     def test_file(self, client, race_id, make_video, started):
@@ -701,11 +776,69 @@ class TestProcessStart:
             "input_type": "file", "input": str(make_video()), "options": {"reset": True},
         })
         assert r.status_code == 200, r.text
-        assert started[0]["arrivals_at_start"] == 1
+        assert [a["id"] for a in listing(client, race_id)] == [confirmed]
 
         first = add_arrival(race_id, timestamp_ms=1000, auto_position=1)
         third = add_arrival(race_id, timestamp_ms=3000, auto_position=2)
         assert [a["id"] for a in listing(client, race_id)] == [first, confirmed, third]
+
+    def reset(self, client, race_id, source, input_type="file"):
+        return client.post(f"/races/{race_id}/process/start", json={
+            "input_type": input_type, "input": str(source), "options": {"reset": True},
+        })
+
+    def test_reset_keeps_everything_a_person_touched(self, client, race_id, make_video, started):
+        url = f"/races/{race_id}/arrivals"
+        typed = client.post(url, json={"bib": "77", "timestamp_ms": 500}).json()["id"]
+        corrected = add_arrival(race_id, bib="18", auto_position=1)
+        client.patch(f"{url}/{corrected}", json={"bib": "13", "status": "MANUAL_OK"})
+        for aid in (typed, corrected):  # sent back to review afterwards
+            client.patch(f"{url}/{aid}", json={"status": "NEEDS_REVIEW"})
+        untracked = add_arrival(race_id, track_id=None, timestamp_ms=1500)
+        confirmed = add_arrival(race_id, status="MANUAL_OK", timestamp_ms=1600)
+        add_arrival(race_id, status="NEEDS_REVIEW", timestamp_ms=1700)
+        add_arrival(race_id, status="AUTO_OK", timestamp_ms=1800)
+
+        assert self.reset(client, race_id, make_video()).status_code == 200
+        rows = listing(client, race_id)
+        assert [a["id"] for a in rows] == [typed, corrected, untracked, confirmed]
+        assert [a["bib"] for a in rows[:2]] == ["77", "13"]
+
+    def test_failed_start_deletes_nothing(self, client, race_id, make_video, started, evidence, monkeypatch, tmp_path):
+        saved = evidence(RED)
+        aid = add_arrival(race_id, bib="7", auto_position=4, **saved)
+        exemplar = client.post(f"/races/{race_id}/arrivals/{aid}/feedback").json()["crop_path"]
+        confirmed = add_arrival(race_id, status="MANUAL_OK", auto_position=5, timestamp_ms=2000)
+        before = listing(client, race_id)
+
+        def unchanged():
+            assert listing(client, race_id) == before
+            assert Path(exemplar).is_file() and Path(saved["burst_dir"]).is_dir()
+            assert client.get(f"/races/{race_id}").json()["video_path"] is None
+            assert "process_start" not in audit_actions(client, race_id)
+            return True
+
+        broken = tmp_path / "broken.mp4"
+        broken.write_bytes(b"not a video")
+        assert self.reset(client, race_id, tmp_path / "missing.mp4").status_code == 422 and unchanged()
+        assert self.reset(client, race_id, broken).status_code == 422 and unchanged()
+        assert self.reset(client, race_id, "ftp://cam/live", "rtmp").status_code == 422 and unchanged()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(processing, "find_spec", lambda name: None)
+            assert self.reset(client, race_id, make_video()).status_code == 503 and unchanged()
+
+        def refuse(*args, **kwargs):
+            raise RuntimeError("The previous run is still stopping.")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(processing, "start_pipeline", refuse)
+            assert self.reset(client, race_id, make_video()).status_code == 409 and unchanged()
+
+        # The same request works once nothing stands in the way
+        assert self.reset(client, race_id, make_video()).status_code == 200
+        assert [a["id"] for a in listing(client, race_id)] == [confirmed]
+        assert not Path(exemplar).exists() and not Path(saved["burst_dir"]).exists()
 
     def test_reset_removes_only_unused_evidence(self, client, race_id, make_video, started, evidence):
         old, kept = evidence(RED), evidence(BLUE)
@@ -813,6 +946,23 @@ class TestRanking:
         assert next_auto_position(db, race_id) == 3
 
 
+class TestEditedFlag:
+    def flag(self, client, race_id, aid):
+        return next(a["edited"] for a in listing(client, race_id) if a["id"] == aid)
+
+    def test_set_by_people_only(self, client, race_id):
+        url = f"/races/{race_id}/arrivals"
+        a, b, c, d = (add_arrival(race_id, auto_position=i, timestamp_ms=i) for i in range(1, 5))
+        client.post(f"{url}/reorder", json={"arrival_ids_in_order": [d, c, b, a]})
+        client.patch(f"{url}/{a}", json={})
+        assert [self.flag(client, race_id, x) for x in (a, b, c, d)] == [False] * 4
+
+        assert client.patch(f"{url}/{a}", json={"bib": "5"}).json()["edited"] is True
+        assert client.patch(f"{url}/{b}", json={"status": "NEEDS_REVIEW"}).json()["edited"] is True
+        assert client.post(f"{url}/merge", json={"keep_id": c, "merge_id": d}).json()["edited"] is True
+        assert client.post(url, json={"timestamp_ms": 9}).json()["edited"] is True
+
+
 # ── Merge ──────────────────────────────────────────────────────────
 
 class TestMerge:
@@ -823,6 +973,11 @@ class TestMerge:
         a = add_arrival(race_id, auto_position=1)
         assert self.merge(client, race_id, a, a).status_code == 400
         assert [x["id"] for x in listing(client, race_id)] == [a]
+
+    @pytest.mark.parametrize("sent, expected", [({}, "7"), ({"bib": None}, "7"), ({"bib": ""}, None), ({"bib": "9"}, "9")])
+    def test_bib_of_the_kept_row(self, client, race_id, sent, expected):
+        a, b = add_arrival(race_id, auto_position=1, bib="7"), add_arrival(race_id, auto_position=2, bib="8")
+        assert self.merge(client, race_id, a, b, **sent).json()["bib"] == expected
 
     def test_merged_rows_cannot_be_merged_again(self, client, race_id):
         a, b, c = (add_arrival(race_id, auto_position=i, timestamp_ms=i) for i in (1, 2, 3))
@@ -1071,6 +1226,8 @@ class TestExportContents:
         assert f'filename="Ano_Final_X_Evil_1_2_{rid}_results.csv"' in disposition
         assert "filename*=UTF-8''A%C3%B1o" in disposition
         assert "x-evil" not in r.headers
+        json_export = client.get(f"/races/{rid}/export.json")
+        assert json_export.headers["content-disposition"] == disposition.replace(".csv", ".json")
 
 
 # ── App setup ──────────────────────────────────────────────────────

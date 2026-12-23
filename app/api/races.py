@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import desc
@@ -77,6 +78,7 @@ def create_race(
         finish_line=calib["finish_line"],
         roi_polygon=calib["roi_polygon"],
         reading_zone=calib["reading_zone"],
+        calibration_size=[width, height],
     )
     db.add(race)
     db.flush()  # assigns the id
@@ -92,18 +94,29 @@ def get_race(race_id: str, db: Session = Depends(get_db)):
 
 
 @router.patch("/{race_id}", response_model=RaceOut)
-def rename_race(race_id: str, body: RacePatch, db: Session = Depends(get_db)):
+def patch_race(race_id: str, body: RacePatch, db: Session = Depends(get_db)):
+    """Rename a race and/or point it at another video on the server."""
     race = get_race_or_404(db, race_id)
-    if body.name != race.name:
+    if body.video_path is not None:
+        video = find_video(body.video_path)
+        if video is None:
+            raise HTTPException(422, f"Video file not found on server: {body.video_path!r}")
+        if video != race.video_path:
+            audit(db, race_id, "set_video", {"video_old": race.video_path, "video_new": video})
+            race.video_path = video
+    if body.name is not None and body.name != race.name:
         audit(db, race_id, "rename_race", {"name_old": race.name, "name_new": body.name})
         race.name = body.name
-        db.commit()
+    db.commit()
     return race
 
 
 @router.delete("/{race_id}", status_code=204)
 def delete_race(race_id: str, db: Session = Depends(get_db)):
-    """Delete a race: its rows, its uploads and all saved evidence images."""
+    """Delete a race: its rows, its uploads and all saved evidence images.
+
+    An upload that another race uses as its video stays until that race is deleted.
+    """
     from app.core.pipeline import remove_pipeline, stop_pipeline
 
     race = get_race_or_404(db, race_id)
@@ -115,16 +128,48 @@ def delete_race(race_id: str, db: Session = Depends(get_db)):
 
     # Arrivals written after this session loaded the race must be cascaded too
     db.expire_all()
-    name = race.name
+    name, video_path = race.name, race.video_path
     db.delete(race)
     db.commit()
     # The audit rows go with the race, so this line is the only record of it
     logger.info("Race deleted  id=%s  name=%r", race_id, name)
 
-    folder = race_dir(race_id)
-    shutil.rmtree(folder, ignore_errors=True)
-    if folder.exists():
-        logger.warning("Could not delete everything in %s", folder)
+    in_use = {Path(p).resolve() for (p,) in db.query(Race.video_path).filter(Race.video_path.is_not(None))}
+    _delete_race_folder(race_dir(race_id), in_use)
+    if video_path:
+        _delete_kept_upload(db, Path(video_path).resolve(), in_use)
+
+
+def _delete_race_folder(folder: Path, in_use: set[Path]) -> None:
+    folder = folder.resolve()
+    keep = {p for p in in_use if folder in p.parents}
+    if not keep:
+        shutil.rmtree(folder, ignore_errors=True)
+        if folder.exists():
+            logger.warning("Could not delete everything in %s", folder)
+        return
+
+    logger.info("Keeping videos that other races use: %s", ", ".join(map(str, keep)))
+    for path in sorted(folder.rglob("*"), reverse=True):  # contents before their folder
+        try:
+            if path.is_dir() and not path.is_symlink():
+                if not any(path in p.parents for p in keep):
+                    path.rmdir()
+            elif path not in keep:
+                path.unlink()
+        except OSError as exc:
+            logger.warning("Could not delete %s: %s", path, exc)
+
+
+def _delete_kept_upload(db: Session, video: Path, in_use: set[Path]) -> None:
+    """Delete an upload that outlived its own race once its last user is gone."""
+    try:
+        owner, folder, _name = video.relative_to(race_dir("").resolve()).parts
+    except ValueError:
+        return  # not <race>/uploads/<file> in our output folder: the user's own video
+    if folder != "uploads" or video in in_use or db.get(Race, owner) is not None:
+        return
+    _delete_race_folder(race_dir(owner), in_use)
 
 
 # ── Audit log ───────────────────────────────────────────────────────
@@ -204,6 +249,7 @@ def set_calibration(race_id: str, body: CalibrationIn, db: Session = Depends(get
     race.roi_polygon = body.roi_polygon
     race.finish_line = body.finish_line
     race.reading_zone = body.reading_zone
+    race.calibration_size = body.calibration_size
     audit(db, race_id, "set_calibration", body.model_dump())
     db.commit()
     db.refresh(race)
@@ -251,22 +297,36 @@ def auto_detect_calibration(
             "Try adjusting angle_thresh_deg, expected_y_frac, or roi_xywh.",
         )
 
-    finish_line = result["finish_line"]
+    finish_line, size = result["finish_line"], result["frame_size"]
+    # The new line is in this frame's pixels; bring the shapes it joins along
+    roi_polygon = _rescale(race.roi_polygon, race.calibration_size, size)
+    reading_zone = _rescale(race.reading_zone, race.calibration_size, size)
 
     if body.save:
         race.finish_line = finish_line
+        race.roi_polygon = roi_polygon
+        race.reading_zone = reading_zone
+        race.calibration_size = size
         audit(db, race_id, "auto_detect_calibration", {
             "finish_line": finish_line, "video_path": video_path, "frame_no": body.frame_no,
-            "t_ms": body.t_ms,
+            "t_ms": body.t_ms, "calibration_size": size,
         })
         db.commit()
         db.refresh(race)
 
     return CalibrationOut(
-        roi_polygon=race.roi_polygon,
+        roi_polygon=roi_polygon,
         finish_line=finish_line,
-        reading_zone=race.reading_zone,
+        reading_zone=reading_zone,
+        calibration_size=size,
     )
+
+
+def _rescale(shape: list | None, old: list | None, new: list) -> list | None:
+    """Convert a shape between frame sizes; unchanged when its size is unknown."""
+    if not shape or not old or list(old) == list(new):
+        return shape
+    return [[x * new[0] / old[0], y * new[1] / old[1]] for x, y in shape]
 
 
 @router.post("/{race_id}/calibration/reset", response_model=CalibrationOut)
@@ -287,6 +347,7 @@ def reset_calibration(
     race.finish_line = calib["finish_line"]
     race.roi_polygon = calib["roi_polygon"]
     race.reading_zone = calib["reading_zone"]
+    race.calibration_size = [width, height]
     audit(db, race_id, "reset_calibration", {"width": width, "height": height})
     db.commit()
     db.refresh(race)

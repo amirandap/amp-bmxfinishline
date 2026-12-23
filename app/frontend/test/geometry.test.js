@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  clientToSource, defaultShapes, isOutside, missingShapes, nearestHandle, placeholderSize,
-  shapesFromApi, shapesFromJson, shapesToApi,
+  clientToSource, defaultShapes, isOtherSize, isOutside, missingShapes, nearestHandle, placeholderSize,
+  sameAspect, scaleShapes, shapesFromApi, shapesFromJson, shapesToApi,
 } from '../src/geometry.js';
 
 const HD = { width: 1920, height: 1080 };
@@ -43,4 +43,31 @@ test('API and JSON round trip', () => {
 test('the finish line wins when handles overlap', () => {
   assert.deepEqual(nearestHandle(defaultShapes(HD), { x: 961, y: 1 }, 20), { shape: 'line', index: 0 });
   assert.equal(nearestHandle(defaultShapes(HD), { x: 500, y: 500 }, 20), null);
+});
+
+test('a calibration made for another size is recognised, larger or smaller', () => {
+  const saved = { finish_line: [[640, 0], [640, 720]], roi_polygon: [[0, 0], [1280, 0], [1280, 720]], calibration_size: [1280, 720] };
+  const shapes = shapesFromApi(saved);
+  assert.equal(isOutside(shapes, HD), false); // which is why the size is needed
+  assert.equal(isOtherSize(shapes, HD), true);
+  assert.equal(isOtherSize(shapes, { width: 640, height: 360 }), true);
+  assert.equal(isOtherSize(shapes, { width: 1280, height: 720 }), false);
+  assert.equal(isOtherSize(shapesFromApi({ ...saved, calibration_size: null }), HD), false);
+});
+
+test('shapes scale to a frame with the same aspect ratio, and carry the new size', () => {
+  const shapes = shapesFromApi({
+    finish_line: [[640, 0], [640, 720]], roi_polygon: [[0, 0], [1280, 0], [1280, 720]],
+    reading_zone: [[10, 20], [30, 40], [50, 60]], calibration_size: [1280, 720],
+  });
+  const scaled = scaleShapes(shapes, HD);
+  assert.deepEqual(shapesToApi(scaled), {
+    finish_line: [[960, 0], [960, 1080]], roi_polygon: [[0, 0], [1920, 0], [1920, 1080]],
+    reading_zone: [[15, 30], [45, 60], [75, 90]],
+  });
+  assert.equal(isOtherSize(scaled, HD), false);
+  assert.equal(sameAspect(HD, { width: 1280, height: 720 }), true);
+  assert.equal(sameAspect(HD, { width: 1366, height: 768 }), true);
+  assert.equal(sameAspect(HD, { width: 1440, height: 1080 }), false);
+  assert.equal(sameAspect(HD, { width: 1080, height: 1920 }), false);
 });

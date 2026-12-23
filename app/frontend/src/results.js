@@ -21,10 +21,33 @@ export function upsertArrival(list, arrival) {
   return sortArrivals([...list, arrival]);
 }
 
+/** Change a rider that is still listed. One that is gone stays gone. */
+export const patchArrival = (list, id, fields) =>
+  sortArrivals(list.map((a) => (a.id === id ? { ...a, ...fields } : a)));
+
+/** Number the riders in the order of `ids`; anyone not in it follows, as they were. */
+export function inOrder(list, ids) {
+  const at = new Map(ids.map((id, i) => [id, i]));
+  return [...list]
+    .sort((a, b) => (at.get(a.id) ?? Infinity) - (at.get(b.id) ?? Infinity) || 0)
+    .map((a, i) => ({ ...a, effective_position: i + 1 }));
+}
+
 export function moveItem(list, from, to) {
   const next = [...list];
   next.splice(to, 0, ...next.splice(from, 1));
   return next;
+}
+
+/**
+ * What a second run does to the list. With `reset` the server replaces only what it found
+ * itself and nobody touched; the riders who stay may be found once more.
+ */
+export function rerunEffect(list, reset) {
+  const kept = reset
+    ? list.filter((a) => a.edited || a.status === 'MANUAL_OK' || a.track_id == null).length
+    : list.length;
+  return { kept, replaced: list.length - kept };
 }
 
 /** The next arrival to review after `id`, wrapping round; null when none is left. */
@@ -50,6 +73,15 @@ export function statusNews(previous, next) {
   const wasActive = previous === 'running' || previous === 'stopping';
   if (!wasActive || previous === next) return null;
   return next === 'finished' || next === 'error' || next === 'idle' ? next : null;
+}
+
+/**
+ * The stream picked in this browser, or null once the race got another video since:
+ * a newer upload, maybe from another device, wins.
+ */
+export function chosenStream({ stream, streamInsteadOf }, videoPath) {
+  if (!stream) return null;
+  return streamInsteadOf === undefined || streamInsteadOf === (videoPath ?? null) ? stream : null;
 }
 
 export const STEPS = ['create', 'upload', 'calibrate', 'process', 'review', 'export'];

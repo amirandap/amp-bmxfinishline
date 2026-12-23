@@ -128,7 +128,7 @@
           <button type="button" id="calib-finish" class="primary" hidden>Close shape</button>
         </div>
         <p class="hint" id="calib-hint" aria-live="polite"></p>
-        <p class="callout warn" id="calib-warning" role="alert" hidden></p>
+        <div class="callout warn" id="calib-warning" role="alert" hidden></div>
         <div class="stage">
           <canvas id="calib-canvas" tabindex="0" aria-label="Video frame with the finish line. Press period or comma to pick a point, arrow keys to move it."></canvas>
           <p id="calib-notice" class="stage-notice" role="status"></p>
@@ -177,7 +177,7 @@
         </dl>
         <label class="check" id="reset-row" hidden>
           <input type="checkbox" id="run-reset" checked>
-          <span>Replace the earlier automatic results <small>Riders you confirmed or added by hand stay, so they will be found a second time.</small></span>
+          <span>Replace the earlier automatic results <small>Riders you added or corrected stay, and may be found a second time.</small></span>
         </label>
         <p class="callout warn" id="backend-warning" role="status" hidden></p>
         <div class="run-actions">
@@ -192,7 +192,7 @@
             <div><dt>Frames</dt><dd id="run-frames" class="num">0</dd></div>
           </dl>
           <p class="callout warn" id="camera-warning" role="alert" hidden>The camera moved during this run. Check that the finish line is still in place, then process again.</p>
-          <p class="callout error" id="run-error" role="alert" hidden></p>
+          <p class="callout" id="run-error" hidden></p>
           <ol class="latest" id="latest" aria-label="Latest crossings"></ol>
         </div>
       </section>
@@ -292,7 +292,7 @@
     <div id="merge-options" class="merge-options" role="radiogroup" aria-labelledby="merge-title"></div>
     <div class="field"><label for="merge-bib">Plate number</label><input type="text" id="merge-bib" class="num" maxlength="8" autocomplete="off" inputmode="numeric"></div>
     <div class="modal-actions">
-      <button value="cancel" formnovalidate>Cancel</button>
+      <button type="button" id="merge-cancel">Cancel</button>
       <button value="ok" class="primary">Merge</button>
     </div>
   </form>

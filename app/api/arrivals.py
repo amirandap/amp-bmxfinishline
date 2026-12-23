@@ -40,6 +40,7 @@ def _to_out(a: Arrival, position: int | None) -> ArrivalOut:
         crossing_frame_path=a.crossing_frame_path,
         burst_dir=a.burst_dir,
         merged_into=a.merged_into,
+        edited=a.edited,
         effective_position=position,
         gallery_confidence=a.gallery_confidence,
         bbox=a.bbox,
@@ -77,6 +78,7 @@ def create_arrival(race_id: str, body: ArrivalCreate, db: Session = Depends(get_
         # A bib typed in by a person is certain
         confidence=1.0 if body.bib else 0.0,
         status=body.status,
+        edited=True,
     )
     db.add(arrival)
     db.flush()  # assigns the id
@@ -162,6 +164,7 @@ def patch_arrival(race_id: str, arrival_id: str, body: ArrivalPatch, db: Session
         changes["status_new"] = body.status
 
     if changes:
+        arrival.edited = True
         audit(db, race_id, "patch_arrival", changes, arrival_id)
     db.commit()
     return _one_out(db, arrival)
@@ -230,12 +233,13 @@ def merge_arrivals(race_id: str, body: MergeIn, db: Session = Depends(get_db)):
         keep.bib_crop_path = merge.bib_crop_path
 
     old_bib = keep.bib
-    bib = body.bib or keep.bib or merge.bib
-    if not body.bib and not old_bib and merge.bib:
+    bib = (body.bib or None) if body.bib is not None else keep.bib or merge.bib
+    if body.bib is None and not old_bib and merge.bib:
         keep.confidence = merge.confidence
         keep.candidates = merge.candidates
     _set_bib(db, keep, bib)
     keep.status = "MANUAL_OK"
+    keep.edited = True
 
     # Rows that were merged into this one earlier now belong to the kept row
     db.query(Arrival).filter(

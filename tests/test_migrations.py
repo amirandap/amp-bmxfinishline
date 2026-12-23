@@ -129,6 +129,44 @@ def test_recovers_from_an_interrupted_upgrade(engine):
     assert _schema_diff(engine) == []
 
 
+def test_marks_rows_people_already_edited(engine):
+    """Otherwise the first reset after the upgrade deletes their corrections."""
+    row = "INSERT INTO arrivals VALUES ('{}', 'r1', 7, 1.0, '4', 0.9, NULL, '{}', 1, NULL, NULL, NULL, NULL);"
+    _run_old_sql(engine, _OLD_SCHEMA + row.format("ok", "MANUAL_OK") + row.format("no", "NEEDS_REVIEW") + row.format("kept", "NEEDS_REVIEW")
+                 + "INSERT INTO audit_logs VALUES (2, 'r1', 'kept', 'merge', NULL, NULL);"
+                 + "INSERT INTO audit_logs VALUES (3, 'r1', NULL, 'reorder', NULL, NULL);")
+    init_db(engine)
+    with Session(engine) as db:
+        # a1 was AUTO_OK but has a patch_arrival audit row
+        assert {a.id: a.edited for a in db.query(Arrival)} == {"a1": True, "ok": True, "no": False, "kept": True}
+
+
+def test_downgrade_keeps_rows(engine):
+    from alembic import command
+    from alembic.config import Config
+
+    init_db(engine)
+    with Session(engine) as db:
+        db.add(Race(id="r1", name="Kept", video_path="/v.mp4", calibration_size=[10, 10]))
+        db.flush()
+        db.add(Arrival(id="a1", race_id="r1", timestamp_ms=1, edited=True))
+        db.add(BibFeedback(race_id="r1", arrival_id="a1", bib="4"))
+        db.commit()
+    cfg = Config()
+    cfg.set_main_option("script_location", str(ROOT / "migrations"))
+    with engine.begin() as con:
+        cfg.attributes["connection"] = con
+        command.downgrade(cfg, "0001")
+    assert _revision(engine) == "0001"
+    assert "video_path" not in {c["name"] for c in inspect(engine).get_columns("races")}
+
+    init_db(engine)
+    assert _schema_diff(engine) == []
+    with Session(engine) as db:
+        assert (db.get(Race, "r1").name, db.get(Arrival, "a1").edited) == ("Kept", False)
+        assert db.query(BibFeedback).count() == 1
+
+
 def test_downgrade_and_back(engine):
     from alembic import command
     from alembic.config import Config

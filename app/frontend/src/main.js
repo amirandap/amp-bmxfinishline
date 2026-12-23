@@ -34,3 +34,8 @@ function openFromAddress() {
 
 loadRaces().then(openFromAddress);
 window.addEventListener('hashchange', openFromAddress);
+
+// A held Enter key would press whatever comes up next: the next rider, or a dialog's button.
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.repeat && !e.target.matches('textarea')) e.preventDefault();
+}, true);

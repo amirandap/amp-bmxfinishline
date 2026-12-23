@@ -3,12 +3,14 @@
 export const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 export const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
-export const emptyShapes = () => ({ line: null, roi: [], zone: [] });
+/** `size` is the frame the shapes were drawn on, or null when nobody recorded it. */
+export const emptyShapes = () => ({ line: null, roi: [], zone: [], size: null });
 
 export const cloneShapes = (s) => ({
   line: s.line && s.line.map((p) => ({ ...p })),
   roi: s.roi.map((p) => ({ ...p })),
   zone: s.zone.map((p) => ({ ...p })),
+  size: s.size ?? null,
 });
 
 /** Map a pointer position to source pixels, clamped to the frame. */
@@ -24,10 +26,12 @@ const toPoints = (list) =>
 
 export function shapesFromApi(calibration) {
   const line = toPoints(calibration?.finish_line);
+  const [width, height] = calibration?.calibration_size ?? [];
   return {
     line: line.length === 2 ? line : null,
     roi: toPoints(calibration?.roi_polygon),
     zone: toPoints(calibration?.reading_zone),
+    size: width && height ? { width, height } : null,
   };
 }
 
@@ -85,6 +89,7 @@ export const defaultShapes = (size) => ({
   ],
   roi: fullFrame(size),
   zone: [],
+  size: { width: size.width, height: size.height },
 });
 
 /**
@@ -96,6 +101,28 @@ export function placeholderSize(shapes) {
   const size = { width: shapes.roi[2].x, height: shapes.roi[2].y };
   const same = JSON.stringify(shapesToApi(shapes)) === JSON.stringify(shapesToApi(defaultShapes(size)));
   return same ? size : null;
+}
+
+export const sameSize = (a, b) => a.width === b.width && a.height === b.height;
+
+/** Same picture at another resolution? Tolerates the rounding of odd sizes. */
+export const sameAspect = (a, b) => Math.abs(a.width / a.height - b.width / b.height) < 0.02;
+
+/** Were these shapes drawn on a frame of another size? */
+export const isOtherSize = (shapes, frame) => Boolean(shapes.size) && !sameSize(shapes.size, frame);
+
+/** Bring shapes over to a frame of another size. */
+export function scaleShapes(shapes, { width, height }) {
+  const scale = (points) => points.map((p) => ({
+    x: clamp((p.x * width) / shapes.size.width, 0, width),
+    y: clamp((p.y * height) / shapes.size.height, 0, height),
+  }));
+  return {
+    line: shapes.line && scale(shapes.line),
+    roi: scale(shapes.roi),
+    zone: scale(shapes.zone),
+    size: { width, height },
+  };
 }
 
 export const isOutside = (shapes, { width, height }) =>

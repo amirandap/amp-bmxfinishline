@@ -31,6 +31,7 @@ Bib = Annotated[
     str,
     StringConstraints(strip_whitespace=True, max_length=8, pattern=r"^[^\x00-\x1f\x7f]*$"),
 ]
+FrameSize = Annotated[List[Annotated[int, Field(ge=1, le=100_000)]], Field(min_length=2, max_length=2)]
 Point = Annotated[List[FiniteFloat], Field(min_length=2, max_length=2)]
 
 
@@ -41,7 +42,14 @@ class RaceCreate(BaseModel):
 
 
 class RacePatch(BaseModel):
-    name: RaceName
+    name: Optional[RaceName] = None
+    video_path: Optional[str] = Field(None, min_length=1, description="Server-side path of a video that exists")
+
+    @model_validator(mode="after")
+    def _changes_something(self):
+        if self.name is None and self.video_path is None:
+            raise ValueError("Give a name or a video_path")
+        return self
 
 
 class RaceOut(BaseModel):
@@ -53,6 +61,7 @@ class RaceOut(BaseModel):
     roi_polygon: Optional[List[List[float]]] = None
     finish_line: Optional[List[List[float]]] = None
     reading_zone: Optional[List[List[float]]] = None
+    calibration_size: Optional[List[int]] = None
     video_path: Optional[str] = None
 
 
@@ -62,6 +71,7 @@ class CalibrationIn(BaseModel):
     roi_polygon: List[Point] = Field(..., min_length=3, description="Polygon ROI as [[x,y], ...]")
     finish_line: List[Point] = Field(..., min_length=2, max_length=2, description="Finish line [[x1,y1],[x2,y2]]")
     reading_zone: Optional[List[Point]] = Field(None, description="Optional bib reading zone polygon")
+    calibration_size: Optional[FrameSize] = Field(None, description="[w, h] of the frame the shapes were drawn on")
 
     @field_validator("finish_line")
     @classmethod
@@ -86,6 +96,7 @@ class CalibrationOut(BaseModel):
     roi_polygon: Optional[List[List[float]]] = None
     finish_line: Optional[List[List[float]]] = None
     reading_zone: Optional[List[List[float]]] = None
+    calibration_size: Optional[List[int]] = None
 
 
 class AutoDetectIn(BaseModel):
@@ -177,6 +188,7 @@ class ArrivalOut(BaseModel):
     crossing_frame_path: Optional[str] = None
     burst_dir: Optional[str] = None
     merged_into: Optional[str] = None
+    edited: bool = False  # added or corrected by a person; survives a reset
     # Dense 1..N rank, the same number the exports show.  None once merged away.
     effective_position: Optional[int] = None
     gallery_confidence: Optional[float] = None
@@ -210,7 +222,7 @@ class ReorderIn(BaseModel):
 class MergeIn(BaseModel):
     keep_id: str
     merge_id: str
-    bib: Optional[Bib] = None
+    bib: Optional[Bib] = Field(None, description='Bib for the kept row; "" clears it, null uses what the rows have')
 
 
 class BurstOut(BaseModel):

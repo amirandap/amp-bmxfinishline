@@ -1,6 +1,6 @@
 // The create -> upload -> calibrate -> process -> review -> export stepper.
 
-import { isCalibrated } from './calibration.js';
+import { calibrationSizeProblem, isCalibrated } from './calibration.js';
 import { $, h, icon } from './dom.js';
 import { baseName, plural } from './format.js';
 import { STEPS, currentStep, duplicateBibs, needsReview } from './results.js';
@@ -12,11 +12,13 @@ const NAMES = {
 
 const hasSource = () => Boolean(store.stream || store.race?.video_path);
 
+const calibrationReady = () => isCalibrated() && !store.calibrationDirty && !calibrationSizeProblem();
+
 /** The step that needs work next, whatever panel is open. */
 export const nextStep = () => currentStep({
   race: store.race,
   hasSource: hasSource(),
-  calibrated: isCalibrated() && !store.calibrationDirty,
+  calibrated: calibrationReady(),
   status: store.status,
   arrivals: store.arrivals,
 });
@@ -31,8 +33,8 @@ function details() {
     create: { done: true, text: 'Done' },
     upload: { done: hasSource(), text: video || 'No video yet' },
     calibrate: {
-      done: isCalibrated() && !store.calibrationDirty,
-      text: store.calibrationDirty ? 'Unsaved' : isCalibrated() ? 'Saved' : 'Draw the line',
+      done: calibrationReady(),
+      text: store.calibrationDirty ? 'Unsaved' : !isCalibrated() ? 'Draw the line' : calibrationReady() ? 'Saved' : 'Check the size',
     },
     process: {
       done: processed && !isActive(state),

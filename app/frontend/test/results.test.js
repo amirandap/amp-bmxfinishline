@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  arrivalFromMessage, currentStep, duplicateBibs, moveItem, nextToReview, reconnectDelay, statusNews, upsertArrival,
+  arrivalFromMessage, chosenStream, currentStep, duplicateBibs, inOrder, moveItem, nextToReview, patchArrival, reconnectDelay,
+  rerunEffect, statusNews, upsertArrival,
 } from '../src/results.js';
 
 const a = (id, status = 'AUTO_OK', extra = {}) => ({ id, status, timestamp_ms: 0, ...extra });
@@ -51,4 +52,36 @@ test('the current step follows the work', () => {
 test('reconnects back off and stay bounded', () => {
   const mid = () => 0.5;
   assert.deepEqual([0, 1, 2, 10].map((n) => reconnectDelay(n, mid)), [1000, 2000, 4000, 30000]);
+});
+
+test('a change to a rider who is gone does not bring the row back', () => {
+  const list = [a('x', 'NEEDS_REVIEW'), a('y')];
+  assert.deepEqual(patchArrival(list, 'gone', { bib: '5' }).map((r) => r.id), ['x', 'y']);
+  assert.equal(patchArrival(list, 'x', { bib: '5' })[0].bib, '5');
+});
+
+test('a new order numbers every rider, with unlisted ones last', () => {
+  const list = [a('x'), a('y'), a('new'), a('z')];
+  const next = inOrder(list, ['z', 'x', 'y']);
+  assert.deepEqual(next.map((r) => [r.id, r.effective_position]), [['z', 1], ['x', 2], ['y', 3], ['new', 4]]);
+});
+
+test('processing again replaces only automatic results nobody touched', () => {
+  const list = [
+    a('auto', 'AUTO_OK', { track_id: 1, edited: false }),
+    a('unread', 'NEEDS_REVIEW', { track_id: 2, edited: false }),
+    a('confirmed', 'MANUAL_OK', { track_id: 3, edited: false }),
+    a('corrected, then sent back', 'NEEDS_REVIEW', { track_id: 0, edited: true }),
+    a('added by hand', 'AUTO_OK', { track_id: null, edited: false }),
+  ];
+  assert.deepEqual(rerunEffect(list, true), { kept: 3, replaced: 2 });
+  assert.deepEqual(rerunEffect(list, false), { kept: 5, replaced: 0 });
+});
+
+test('a stream picked here gives way to a video uploaded since, from any device', () => {
+  const stream = { url: 'rtmp://camera/live' };
+  assert.equal(chosenStream({ stream, streamInsteadOf: null }, null), stream);
+  assert.equal(chosenStream({ stream, streamInsteadOf: '/old.mp4' }, '/old.mp4'), stream);
+  assert.equal(chosenStream({ stream, streamInsteadOf: '/old.mp4' }, '/new.mp4'), null);
+  assert.equal(chosenStream({ stream: null }, '/new.mp4'), null);
 });

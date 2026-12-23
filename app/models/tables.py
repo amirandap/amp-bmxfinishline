@@ -7,6 +7,7 @@ import uuid
 from typing import Optional
 
 from sqlalchemy import (
+    Boolean,
     Column,
     String,
     Integer,
@@ -15,6 +16,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     JSON,
+    false,
 )
 from sqlalchemy.orm import relationship
 
@@ -43,6 +45,8 @@ class Race(Base):
     roi_polygon = Column(JSON, nullable=True)       # [[x,y], ...]
     finish_line = Column(JSON, nullable=True)        # [[x1,y1],[x2,y2]]
     reading_zone = Column(JSON, nullable=True)       # [[x,y], ...] or null
+
+    calibration_size = Column(JSON, nullable=True)   # [w, h] of the frame it was drawn on
 
     # Server path of the last uploaded / processed video
     video_path = Column(Text, nullable=True)
@@ -76,6 +80,9 @@ class Arrival(Base):
     burst_dir: Optional[str] = Column(Text, nullable=True)
     bib_crop_path: Optional[str] = Column(Text, nullable=True)  # best bib crop saved by the pipeline
     bbox = Column(JSON, nullable=True)  # [x1, y1, x2, y2] at the crossing frame
+
+    # A person added or corrected this row, whatever its status is now
+    edited: bool = Column(Boolean, nullable=False, default=False, server_default=false())
 
     merged_into: Optional[str] = Column(String(12), nullable=True)
 

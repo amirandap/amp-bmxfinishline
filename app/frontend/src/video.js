@@ -1,10 +1,12 @@
 // Video step: upload with progress, a file already on the server, or a live stream.
 
-import { API_BASE, api, isStale, racePath, uploadVideo } from './api.js';
+import { API_BASE, api, racePath, uploadVideo } from './api.js';
 import { videoChanged } from './calibration.js';
 import { $, toast } from './dom.js';
 import { baseName, formatBytes } from './format.js';
 import { recall, remember } from './memory.js';
+import { videoSaved } from './races.js';
+import { chosenStream } from './results.js';
 import { goTo } from './steps.js';
 import { emit, isActive, on, store } from './store.js';
 
@@ -43,9 +45,7 @@ export function setupVideo() {
 
   on('select', () => {
     if (!store.race) return;
-    const facts = recall(store.race.id);
-    store.stream = facts.stream ?? null;
-    if (facts.serverPath) store.race.video_path = facts.serverPath;
+    readStream();
     $(`#source-kind input[value="${store.stream ? 'rtmp' : 'file'}"]`).checked = true;
     if (store.stream) {
       for (const key of ['url', 'width', 'height', 'fps']) $(`#stream-${key}`).value = store.stream[key];
@@ -54,7 +54,16 @@ export function setupVideo() {
     renderKind();
     render();
   });
-  on('race status', render);
+  on('race', () => {
+    readStream();
+    render();
+  });
+  on('status', render);
+}
+
+/** A stream is only known to this browser, so a video added since then replaces it. */
+function readStream() {
+  store.stream = chosenStream(recall(store.race.id), store.race.video_path);
 }
 
 function renderKind() {
@@ -100,17 +109,12 @@ async function upload(file) {
   render();
   try {
     const { path } = await promise;
-    remember(race.id, { stream: null, serverPath: null });
-    race.video_path = path;
-    const listed = store.races?.find((r) => r.id === race.id);
-    if (listed) listed.video_path = path;
-    if (store.race?.id === race.id) {
-      store.race.video_path = path;
-      await sourceChosen();
-    }
+    remember(race.id, { stream: null });
+    videoSaved(race.id, path);
+    if (store.race?.id === race.id) await sourceChosen();
     toast(store.race?.id === race.id ? 'Video uploaded' : `Video uploaded for ${race.name}`, 'success');
   } catch (error) {
-    if (!isStale(error)) toast(`${race.name}: ${error.message}`, 'error');
+    toast(`${race.name}: ${error.message}`, 'error');
   } finally {
     uploads.delete(race.id);
     render();
@@ -119,7 +123,6 @@ async function upload(file) {
 
 async function sourceChosen() {
   if (!store.race) return;
-  store.stream = recall(store.race.id).stream ?? null;
   emit('race');
   goTo('calibrate');
   await videoChanged();
@@ -135,11 +138,12 @@ async function useServerPath(e) {
     // Reading a frame is the cheapest way to find out whether the server can open it.
     const res = await fetch(`${API_BASE}${racePath(race.id)}/frame?t_ms=0&path=${encodeURIComponent(path)}`);
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail ?? 'The server can’t open that file.');
-    remember(race.id, { stream: null, serverPath: path });
-    race.video_path = path;
+    const { video_path: saved } = await api('PATCH', racePath(race.id), { video_path: path });
+    remember(race.id, { stream: null });
+    videoSaved(race.id, saved);
     if (store.race?.id === race.id) await sourceChosen();
   } catch (error) {
-    if (!isStale(error)) toast(error.message, 'error');
+    toast(store.race?.id === race.id ? error.message : `${race.name}: ${error.message}`, 'error');
   } finally {
     button.disabled = false;
   }
@@ -154,7 +158,7 @@ async function useStream(e) {
   }
   const stream = { url };
   for (const key of ['width', 'height', 'fps']) stream[key] = Number($(`#stream-${key}`).value);
-  remember(store.race.id, { stream });
+  remember(store.race.id, { stream, streamInsteadOf: store.race.video_path ?? null });
   await sourceChosen();
 }
 

@@ -42,6 +42,9 @@ _DEFAULT_BAND: dict[str, tuple[float, float]] = {
 }
 
 
+_MAX_POSITION = 2**31  # frames or milliseconds (25 days)
+
+
 # ── Frame extraction ────────────────────────────────────────────────
 
 def extract_frame(video_path: str, frame_no: int = 0, t_ms: float | None = None) -> np.ndarray | None:
@@ -62,6 +65,9 @@ def extract_frame(video_path: str, frame_no: int = 0, t_ms: float | None = None)
         if t_ms is not None and t_ms <= 0:
             t_ms, frame_no = None, 0
         by_time = t_ms is not None
+        # Beyond any real video; larger numbers overflow inside OpenCV
+        frame_no = min(frame_no, _MAX_POSITION)
+        t_ms = min(t_ms, _MAX_POSITION) if by_time else None
         wanted_index = int(t_ms * fps / 1000.0) if by_time else frame_no
         if total <= 0 or wanted_index < total:
             if by_time:

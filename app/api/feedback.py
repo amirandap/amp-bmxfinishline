@@ -150,7 +150,7 @@ def _exemplars_of(db: Session, arrival_ids: Iterable[str]) -> list[BibFeedback]:
     return db.query(BibFeedback).filter(BibFeedback.arrival_id.in_(list(arrival_ids))).all()
 
 
-def _delete_file(path: str | None) -> None:
+def delete_file(path: str | None) -> None:
     if path:
         try:
             Path(path).unlink(missing_ok=True)
@@ -160,9 +160,16 @@ def _delete_file(path: str | None) -> None:
 
 def drop_feedback(db: Session, arrival_ids: Iterable[str]) -> None:
     """Take arrivals out of the gallery.  The caller commits."""
-    for row in _exemplars_of(db, arrival_ids):
-        _delete_file(row.crop_path)
+    for path in drop_feedback_rows(db, arrival_ids):
+        delete_file(path)
+
+
+def drop_feedback_rows(db: Session, arrival_ids: Iterable[str]) -> list[str]:
+    """Like ``drop_feedback``, but returns the crop files for a caller that may roll back."""
+    rows = _exemplars_of(db, arrival_ids)
+    for row in rows:
         db.delete(row)
+    return [row.crop_path for row in rows if row.crop_path]
 
 
 def follow_bib_change(db: Session, arrival: Arrival) -> None:
@@ -183,7 +190,7 @@ def follow_bib_change(db: Session, arrival: Arrival) -> None:
             # A full disk must not stop somebody from correcting a bib
             path = _save_exemplar(arrival.race_id, arrival.id, arrival.bib, crop)
             if path and path != row.crop_path:
-                _delete_file(row.crop_path)
+                delete_file(row.crop_path)
                 row.crop_path = path
     arrival.gallery_confidence = None if crop is None else compute_gallery_confidence(
         crop, arrival.bib, arrival.race_id, db, exclude_arrival_id=arrival.id,
@@ -235,7 +242,7 @@ def submit_feedback(
         row = BibFeedback(race_id=race_id, arrival_id=arrival_id)
         db.add(row)
     elif row.crop_path != crop_path:
-        _delete_file(row.crop_path)
+        delete_file(row.crop_path)
     row.bib = arrival.bib
     row.crop_path = crop_path
     row.feature_vector = _compute_feature(crop)

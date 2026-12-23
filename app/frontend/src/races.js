@@ -1,13 +1,17 @@
 // Race list, creating, selecting, renaming, deleting.
 
-import { api, racePath } from './api.js';
+import { api, isStale, raceApi, racePath } from './api.js';
 import { loadArrivals } from './board.js';
+import { loadFrame, showCalibration } from './calibration.js';
 import { $, confirmDialog, h, toast } from './dom.js';
 import { formatDate } from './format.js';
 import { forget } from './memory.js';
 import { STEPS } from './results.js';
 import { goTo, nextStep } from './steps.js';
 import { emit, on, store } from './store.js';
+
+/** Bumped by every change made here, so a list asked for before it can't undo it. */
+let changes = 0;
 
 export function setupRaces() {
   $('#create-form').addEventListener('submit', createRace);
@@ -25,8 +29,12 @@ export function setupRaces() {
   $('#rename-input').addEventListener('keydown', (e) => e.key === 'Escape' && toggleRename(false));
   $('#rename-form').addEventListener('submit', renameRace);
   $('#delete-race').addEventListener('click', deleteRace);
+  window.addEventListener('focus', refreshRaces);
+  document.addEventListener('visibilitychange', refreshRaces);
   on('create', focusCreate);
   on('gone', async () => {
+    if (!store.race) return;
+    forget(store.race.id);
     toast('This race no longer exists on the server.', 'error');
     deselect();
     await loadRaces();
@@ -38,6 +46,47 @@ const showList = () => ($('#shell').dataset.view = 'races');
 function focusCreate() {
   showList();
   $('#new-race-name').focus();
+}
+
+/** Names, new races and videos may have changed on another device. Quiet when it fails. */
+export async function refreshRaces() {
+  if (document.hidden || !store.races) return;
+  const before = changes;
+  let list;
+  try {
+    list = await api('GET', '/races');
+  } catch {
+    return; // the connection badge says so already
+  }
+  if (before !== changes) return;
+  store.races = list;
+  renderList();
+  if (!store.race) return;
+  const fresh = list.find((r) => r.id === store.race.id);
+  if (fresh) showChanges(fresh);
+  else emit('gone');
+}
+
+function showChanges({ name, video_path: video }) {
+  if (name !== store.race.name) showName(name);
+  if (video === store.race.video_path) return;
+  store.race.video_path = video;
+  emit('race');
+  emit('video');
+}
+
+function showName(name) {
+  store.race.name = name;
+  $('#race-name').textContent = name;
+  document.title = `${name} · Finishline`;
+}
+
+/** A video was uploaded or picked here; the race may no longer be the open one. */
+export function videoSaved(id, path) {
+  changes++;
+  for (const race of [store.race, store.races?.find((r) => r.id === id)]) {
+    if (race?.id === id) race.video_path = path;
+  }
 }
 
 export async function loadRaces() {
@@ -53,11 +102,13 @@ export async function loadRaces() {
 }
 
 function renderList() {
+  const focused = document.activeElement?.closest?.('#race-list button')?.dataset.id;
   $('#race-list').replaceChildren(...(store.races.length ? store.races.map((r) => h('li', {},
     h('button', { type: 'button', dataset: { id: r.id }, 'aria-current': r.id === store.race?.id ? 'true' : null },
       h('span', { class: 'race-title' }, r.name),
       h('small', {}, formatDate(r.created_at, { dateStyle: 'medium', timeStyle: 'short' })))))
     : [h('li', { class: 'empty' }, 'No races yet. Name the first one above.')]));
+  if (focused) $(`#race-list [data-id="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
 }
 
 async function createRace(e) {
@@ -68,6 +119,7 @@ async function createRace(e) {
   e.submitter && (e.submitter.disabled = true);
   try {
     const race = await api('POST', '/races', { name });
+    changes++;
     input.value = '';
     store.races = [race, ...(store.races ?? [])];
     renderList();
@@ -81,7 +133,10 @@ async function createRace(e) {
 
 /** `step` pins a panel (from the address bar); otherwise the step that needs work opens. */
 export async function selectRace(id, step) {
-  const race = store.races?.find((r) => r.id === id);
+  const find = () => store.races?.find((r) => r.id === id);
+  // A link can point at a race made on another device since the list was loaded.
+  if (!find()) await refreshRaces();
+  const race = find();
   if (!race) return;
   if (race.id === store.race?.id) {
     $('#shell').dataset.view = 'race';
@@ -114,9 +169,28 @@ export async function selectRace(id, step) {
   emit('select');
   window.scrollTo(0, 0);
   $('#race-name').focus({ preventScroll: true });
-  await loadArrivals();
+  await Promise.all([loadArrivals(), loadRace()]);
   if (session !== store.session || store.step) return;
   goTo(store.stepPinned ? step : nextStep());
+}
+
+/** The list this race was picked from may be old: get its video and calibration as they are now. */
+async function loadRace() {
+  const before = changes;
+  try {
+    const race = await raceApi('GET', '');
+    // An upload finished meanwhile: its path is the newer one.
+    if (before !== changes) race.video_path = store.race.video_path;
+    Object.assign(store.race, race);
+    showName(race.name);
+    emit('race');
+    if (!store.calibrationDirty) showCalibration(race);
+    loadFrame(0);
+  } catch (error) {
+    if (isStale(error)) return;
+    if (error.status === 404) emit('gone');
+    else toast(`Couldn’t load the race. ${error.message}`, 'error');
+  }
 }
 
 function deselect() {
@@ -152,13 +226,12 @@ async function renameRace(e) {
   if (!name) return;
   try {
     const { name: saved } = await api('PATCH', racePath(id), { name });
+    changes++;
     const listed = store.races.find((r) => r.id === id);
     if (listed) listed.name = saved;
     renderList();
     if (store.race?.id !== id) return;
-    store.race.name = saved;
-    $('#race-name').textContent = saved;
-    document.title = `${saved} · Finishline`;
+    showName(saved);
     toggleRename(false);
     $('#rename').focus();
   } catch (error) {
@@ -179,6 +252,7 @@ async function deleteRace() {
   button.disabled = true;
   try {
     await api('DELETE', racePath(id));
+    changes++;
     forget(id);
     store.races = store.races.filter((r) => r.id !== id);
     if (store.race?.id === id) deselect();

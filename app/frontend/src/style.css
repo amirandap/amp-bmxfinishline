@@ -128,6 +128,7 @@ details[open] { display: grid; gap: 12px; }
 .tag { display: inline-block; font: 600 .85rem/1.5 system-ui, sans-serif; white-space: nowrap; color: var(--muted); }
 .tag.warn { color: var(--warn); background: var(--warn-bg); padding: 0 8px; border-radius: 4px; }
 .callout { padding: 10px 14px; border-radius: var(--radius); background: var(--warn-bg); color: var(--warn); font-weight: 600; }
+.callout.error { background: var(--warn); color: var(--surface); }
 
 /* The number plate: always white with black digits, like the real thing. */
 .plate {
@@ -273,7 +274,7 @@ progress:indeterminate::-webkit-progress-bar { background: none; }
 .board { container: board / inline-size; display: grid; gap: 12px; min-width: 0; }
 .board .panel-head #add-rider { margin-left: auto; }
 .duplicates { display: grid; gap: 6px; }
-.duplicates .callout { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; padding: 6px 6px 6px 12px; }
+#calib-warning:not([hidden]), .duplicates .callout { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; padding: 6px 6px 6px 12px; }
 .merge-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; background: var(--sunken); border: 1.5px solid var(--ink); border-radius: var(--radius); }
 .merge-bar p { margin-right: auto; font-weight: 600; }
 .board-head, .row { display: grid; grid-template-columns: 20px 36px 78px 60px minmax(80px, 1fr) minmax(72px, 1fr) minmax(98px, 1.1fr) 116px; align-items: center; column-gap: 10px; padding: 0 8px; }

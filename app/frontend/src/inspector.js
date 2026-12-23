@@ -1,13 +1,14 @@
 // Review one rider: look at the frames, settle the plate, go on to the next.
 
-import { arrivalPath, isStale, mediaUrl, raceApi } from './api.js';
-import { enqueue, loadArrivals, openArrival, setArrivals } from './board.js';
+import { api, arrivalPath, isStale, mediaUrl } from './api.js';
+import { loadArrivals, openArrival, setArrivals, showChange } from './board.js';
 import { $, confirmDialog, h, icon, toast } from './dom.js';
 import { STATUS_LABELS, formatGap, formatPercent, formatTime } from './format.js';
 import { FramePlayer } from './player.js';
 import { duplicateBibs, needsReview, nextToReview, upsertArrival } from './results.js';
 import { goTo } from './steps.js';
 import { on, store } from './store.js';
+import { enqueue } from './writes.js';
 
 const wide = window.matchMedia('(min-width: 1000px)');
 let shown = null;
@@ -15,6 +16,22 @@ let player = null;
 let viewerPlayer = null;
 /** Focus the plate field after moving on with the keyboard; not after a tap on a phone. */
 let focusInput = false;
+/**
+ * Saving puts the next rider under the same key and the same buttons. A second press this
+ * soon was meant for the rider before: it must not confirm one nobody has looked at.
+ */
+const TOO_SOON_MS = 500;
+let advancedAt = -Infinity;
+let typed = false;
+/** Plates typed but not saved, by arrival, so that looking at another rider doesn't lose them. */
+const drafts = new Map();
+function pressedTwice() {
+  if (performance.now() - advancedAt >= TOO_SOON_MS) return false;
+  // The second click left the focus on its button, where the next Enter would press it.
+  if (finePointer()) $('#bib').focus({ preventScroll: true });
+  return true;
+}
+const finePointer = () => window.matchMedia('(pointer: fine)').matches;
 
 export function setupInspector() {
   const dialog = $('#inspector');
@@ -52,7 +69,7 @@ function open() {
   renderPrompt();
   $(`#board li[data-id="${CSS.escape(arrival.id)}"]`)?.scrollIntoView({ block: 'nearest' });
   const input = $('#bib');
-  if (focusInput || window.matchMedia('(pointer: fine)').matches) {
+  if (focusInput || finePointer()) {
     input.focus({ preventScroll: true });
     input.select();
   }
@@ -106,11 +123,17 @@ export function startReview() {
 
 function build(a) {
   shown = a.id;
+  typed = false;
   const input = h('input', {
     type: 'text', id: 'bib', class: 'num', maxlength: '8', inputmode: 'numeric', enterkeyhint: 'next', autocomplete: 'off', spellcheck: 'false',
-    'aria-describedby': 'bib-error', oninput: () => ($('#bib-error').hidden = true),
+    'aria-describedby': 'bib-error', oninput: () => {
+      typed = true;
+      drafts.set(a.id, input.value);
+      $('#bib-error').hidden = true;
+    },
   });
-  input.value = a.bib ?? '';
+  if (drafts.has(a.id)) typed = true;
+  input.value = drafts.get(a.id) ?? a.bib ?? '';
   const candidates = (a.candidates ?? []).filter((c) => c.bib);
   // Scores add up over many frames, so only their share of the total means something.
   const total = candidates.reduce((sum, c) => sum + (c.score || 0), 0) || 1;
@@ -130,11 +153,11 @@ function build(a) {
       h('div', { class: 'joined big-entry' }, input, h('button', { type: 'submit', class: 'primary', id: 'bib-save' })),
       h('p', { class: 'field-error', id: 'bib-error', role: 'alert', hidden: true }),
       candidates.length > 0 && h('div', { class: 'candidates', role: 'group', 'aria-label': 'Possible readings, with their share of all readings' },
-        ...candidates.map((c) => h('button', { type: 'button', class: 'candidate', onclick: () => save(a.id, String(c.bib)) },
+        ...candidates.map((c) => h('button', { type: 'button', class: 'candidate', onclick: () => pressedTwice() || save(a.id, String(c.bib)) },
           h('span', { class: 'plate' }, String(c.bib)),
           h('small', { class: 'num' }, formatPercent((c.score || 0) / total))))),
       h('div', { class: 'secondary' },
-        h('button', { type: 'button', onclick: () => save(a.id, '') }, 'No readable plate'),
+        h('button', { type: 'button', onclick: () => pressedTwice() || save(a.id, '') }, 'No readable plate'),
         h('button', { type: 'button', id: 'mark-review', onclick: () => markForReview(a.id) }, 'Check again later'),
         h('button', { type: 'button', class: 'danger-text', onclick: () => remove(a.id) }, 'Delete'))),
     player ? player.el : h('p', { class: 'hint' }, 'Added by hand, so there is no picture.'),
@@ -169,6 +192,7 @@ function refresh() {
 
 function submit(e) {
   e.preventDefault();
+  if (!typed && pressedTwice()) return;
   const bib = $('#bib').value.trim();
   if (!bib) {
     $('#bib-error').textContent = 'Type the number, or choose “No readable plate”.';
@@ -183,12 +207,14 @@ function submit(e) {
  * rider goes back to how it was, with a message that says which one.
  */
 async function save(id, bib) {
+  drafts.delete(id);
   const before = store.arrivals.find((a) => a.id === id);
   const position = store.arrivals.indexOf(before) + 1;
   const next = nextToReview(store.arrivals, id);
   const wasReview = needsReview(before);
-  setArrivals(upsertArrival(store.arrivals, { id, bib: bib || null, status: 'MANUAL_OK' }));
+  showChange(id, { bib: bib || null, status: 'MANUAL_OK', edited: true });
   if (next) {
+    advancedAt = performance.now();
     focusInput = true;
     openArrival(next.id);
   } else if (wasReview) {
@@ -199,34 +225,37 @@ async function save(id, bib) {
     toast(bib ? `Position ${position} is plate ${bib}` : `Position ${position} has no plate`, 'success');
   }
   try {
-    const saved = await enqueue(() => raceApi('PATCH', `/arrivals/${encodeURIComponent(id)}`, { bib, status: 'MANUAL_OK' }));
-    setArrivals(upsertArrival(store.arrivals, saved));
-    if (bib && (before.has_crop || before.has_image)) teach(id);
+    await enqueue(async (call) => {
+      await call('PATCH', `/arrivals/${encodeURIComponent(id)}`, { bib, status: 'MANUAL_OK' });
+      if (bib && (before.has_crop || before.has_image)) teach(before);
+    }, `Position ${position}, ${bib ? `plate ${bib}` : 'no plate'}, wasn’t saved.`);
   } catch (error) {
     if (isStale(error)) return;
-    setArrivals(upsertArrival(store.arrivals, { id, bib: before.bib, status: before.status }));
+    showChange(id, { bib: before.bib, status: before.status, edited: before.edited });
     toast(`Position ${position} wasn’t saved. ${error.message}`, 'error');
   }
+  loadArrivals();
 }
 
 /** A confirmed plate becomes an example for recognising the same rider later. */
-async function teach(id) {
+async function teach(arrival) {
   try {
-    const { gallery_confidence: match } = await raceApi('POST', `/arrivals/${encodeURIComponent(id)}/feedback`);
-    if (match != null) setArrivals(upsertArrival(store.arrivals, { id, gallery_confidence: match }));
+    const { gallery_confidence: match } = await api('POST', arrivalPath(arrival, '/feedback'));
+    if (match != null) showChange(arrival.id, { gallery_confidence: match });
   } catch (error) {
     // The plate itself is saved; a missing example only means a little less help later.
-    if (!isStale(error)) console.info('Example not stored:', error.message);
+    console.info('Example not stored:', error.message);
   }
 }
 
 async function markForReview(id) {
   try {
-    const saved = await enqueue(() => raceApi('PATCH', `/arrivals/${encodeURIComponent(id)}`, { status: 'NEEDS_REVIEW' }));
-    setArrivals(upsertArrival(store.arrivals, saved));
+    await enqueue((call) => call('PATCH', `/arrivals/${encodeURIComponent(id)}`, { status: 'NEEDS_REVIEW' }), 'A rider wasn’t marked to check again.');
   } catch (error) {
-    if (!isStale(error)) toast(`Not changed. ${error.message}`, 'error');
+    if (isStale(error)) return;
+    toast(`Not changed. ${error.message}`, 'error');
   }
+  loadArrivals();
 }
 
 async function remove(id) {
@@ -239,15 +268,17 @@ async function remove(id) {
     danger: true,
   });
   if (!sure) return;
+  openArrival(store.arrivals[position]?.id ?? store.arrivals[position - 2]?.id ?? null);
+  setArrivals(store.arrivals.filter((x) => x.id !== id));
   try {
-    await enqueue(() => raceApi('DELETE', `/arrivals/${encodeURIComponent(id)}`));
-    openArrival(store.arrivals[position]?.id ?? store.arrivals[position - 2]?.id ?? null);
-    setArrivals(store.arrivals.filter((x) => x.id !== id));
+    await enqueue((call) => call('DELETE', `/arrivals/${encodeURIComponent(id)}`), `Position ${position} wasn’t deleted.`);
     toast('Rider deleted', 'success');
-    loadArrivals();
   } catch (error) {
-    if (!isStale(error)) toast(`Not deleted. ${error.message}`, 'error');
+    if (isStale(error)) return;
+    setArrivals(upsertArrival(store.arrivals, a));
+    toast(`Position ${position} wasn’t deleted. ${error.message}`, 'error');
   }
+  loadArrivals();
 }
 
 function browse(by) {

@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import threading
+from importlib.util import find_spec
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.common import audit, find_video, get_race_or_404
-from app.api.feedback import drop_feedback
+from app.api.feedback import delete_file, drop_feedback_rows
 from app.models import get_db, get_session_factory
 from app.models.tables import Arrival
 from app.schemas import ProcessStartIn, ProcessStatusOut
+from app.core.linefinder import extract_frame
 from app.core.pipeline import get_pipeline, start_pipeline, stop_pipeline
 
 router = APIRouter(prefix="/races/{race_id}/process", tags=["processing"])
@@ -36,28 +39,38 @@ def _check_stream_url(url: str) -> str:
     return url
 
 
-def _clear_previous_run(db: Session, race_id: str) -> tuple[int, set[str]]:
-    """Delete what earlier runs found, keep what a person confirmed.
+def _clear_previous_run(db: Session, race_id: str) -> tuple[int, list[str]]:
+    """Delete what earlier runs found, keep everything a person had a hand in.
 
-    Returns how many rows went and the evidence folders nothing refers to anymore.
-    The caller commits and then removes those.
+    Returns how many rows went and the evidence nothing refers to anymore.  Only the
+    rows change here, uncommitted; the files are for the caller to delete later.
     """
-    detected = (
-        db.query(Arrival)
-        .filter(Arrival.race_id == race_id, Arrival.status.in_(("AUTO_OK", "NEEDS_REVIEW")))
-        .all()
-    )
-    drop_feedback(db, [a.id for a in detected])
+    rows = db.query(Arrival).filter(Arrival.race_id == race_id, Arrival.status != "MERGED").all()
+    # Not by status alone: a corrected plate can be sent back to review
+    detected = [
+        a for a in rows
+        if not a.edited and a.status != "MANUAL_OK" and a.track_id is not None
+    ]
+    evidence = drop_feedback_rows(db, [a.id for a in detected])
     for arrival in detected:
         db.delete(arrival)
     # The kept rows' place among the old detections means nothing to the new ones;
     # without an auto_position they are slotted in by timestamp.
-    db.query(Arrival).filter(Arrival.race_id == race_id, Arrival.status == "MANUAL_OK").update(
-        {"auto_position": None}, synchronize_session="fetch",
-    )
+    gone = {a.id for a in detected}
+    for arrival in rows:
+        if arrival.id not in gone:
+            arrival.auto_position = None
     db.flush()
     in_use = {d for (d,) in db.query(Arrival.burst_dir).filter(Arrival.race_id == race_id)}
-    return len(detected), {a.burst_dir for a in detected if a.burst_dir} - in_use
+    return len(detected), evidence + [d for d in {a.burst_dir for a in detected} if d and d not in in_use]
+
+
+def _check_can_run(input_type: str, source: str) -> None:
+    """Find out now what would otherwise end the run right after the old results went."""
+    if find_spec("ultralytics") is None:
+        raise HTTPException(503, "The rider detector (ultralytics) isn't installed, so nothing was deleted")
+    if input_type == "file" and extract_frame(source) is None:
+        raise HTTPException(422, "Could not read this video, so nothing was deleted")
 
 
 @router.post("/start", response_model=ProcessStatusOut)
@@ -73,6 +86,8 @@ def process_start(race_id: str, body: ProcessStartIn, db: Session = Depends(get_
     else:
         source = _check_stream_url(body.input)
     options = body.options.model_dump(exclude_none=True) if body.options else {}
+    if options.get("reset"):
+        _check_can_run(body.input_type, source)
 
     with _start_lock:
         running = get_pipeline(race_id)
@@ -80,22 +95,32 @@ def process_start(race_id: str, body: ProcessStartIn, db: Session = Depends(get_
             raise HTTPException(409, "Pipeline already running for this race")
 
         detail = {"input_type": body.input_type, "input": source, "options": options}
-        old_evidence: set[str] = set()
+        old_evidence: list[str] = []
         if options.get("reset"):
             detail["arrivals_deleted"], old_evidence = _clear_previous_run(db, race_id)
         if body.input_type == "file":
             race.video_path = source
         audit(db, race_id, "process_start", detail)
-        # Before the thread starts: it reads this race through its own session
-        db.commit()
-        for folder in old_evidence:
-            shutil.rmtree(folder, ignore_errors=True)
+        # Find database problems before there is a run to call back
+        db.flush()
 
+        # Committed only once the run has started: an exception here rolls it all back.
+        # The run needs nothing from this transaction, and writes only much later.
         try:
             pipe = start_pipeline(race_id, get_session_factory(), body.input_type, source, options)
         except RuntimeError as e:
             raise HTTPException(409, str(e))
+        try:
+            db.commit()
+        except Exception:
+            stop_pipeline(race_id)
+            raise
 
+    for path in old_evidence:
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            delete_file(path)
     return pipe.status.as_dict()
 
 
