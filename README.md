@@ -1,287 +1,260 @@
-# Grassroot Finishline Backend
+<div align="center">
 
-A production-ready Python backend that processes bicycle race video (720p/1080p, 30 fps), detects finish-line crossings, reads front bib numbers via OCR, generates an arrival ranking by timestamp, and exposes a REST API for calibration, processing control, arrivals, manual corrections, and export.
+# 🏁 Finishline
 
-## Architecture
+**Photo-finish timing for BMX and grassroots bike races, from one ordinary camera.**
 
-```
-┌────────────┐     ┌──────────────┐     ┌────────────┐
-│ FrameSource│────▶│ YOLO + Track │────▶│  Crossing   │
-│ (MP4/RTMP) │     │  (in ROI)    │     │  Detector   │
-└────────────┘     └──────────────┘     └─────┬──────┘
-                                              │ FinishEvent
-                                        ┌─────▼──────┐
-                                        │   Burst     │
-                                        │   Capture   │
-                                        └─────┬──────┘
-                                        ┌─────▼──────┐
-                                        │  OCR + Fuse │
-                                        │  (PaddleOCR)│
-                                        └─────┬──────┘
-                                        ┌─────▼──────┐
-                                        │  Persist    │
-                                        │  (SQLite/PG)│
-                                        └─────┬──────┘
-                                        ┌─────▼──────┐
-                                        │  REST API   │
-                                        │  (FastAPI)  │
-                                        └────────────┘
-```
+Point a phone at the line, upload the clip, and get the finish order with times and plate numbers.<br>
+No chips, no mats, no cloud. It runs on your laptop.
 
-### Module layout
+[![CI](https://github.com/amirandap/amp-bmxfinishline/actions/workflows/ci.yml/badge.svg)](https://github.com/amirandap/amp-bmxfinishline/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white)
+![YOLO](https://img.shields.io/badge/detection-YOLOv8-111F68)
+![Docker](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)
 
-| Module | Responsibility |
-|---|---|
-| `app/core/ingest.py` | `FrameSource` abstraction (MP4 via OpenCV, RTMP via FFmpeg) |
-| `app/core/detection.py` | YOLO detection + ByteTrack tracking, ROI masking |
-| `app/core/crossing.py` | Finish-line crossing logic with cooldown & dedup |
-| `app/core/burst.py` | Ring buffer + evidence persistence |
-| `app/core/ocr.py` | Bib crop, PaddleOCR, confidence-weighted fusion |
-| `app/core/geometry.py` | Point-in-polygon, side-of-line, polygon mask |
-| `app/core/pipeline.py` | End-to-end orchestrator (background thread) |
-| `app/api/` | FastAPI routers for races, calibration, processing, arrivals, export |
-| `app/models/` | SQLAlchemy ORM models, DB session management |
-| `app/schemas/` | Pydantic request/response schemas |
+[Quick start](#-quick-start) · [Race day](#-race-day-in-six-steps) · [How it works](#-how-it-works) · [Accuracy](#-accuracy-and-limits) · [API](#-api) · [Development](#-development)
 
----
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/review-dark.webp">
+  <img alt="Finish order board with six riders. Position 2 is open for review, showing the plate close-up and the frame where the rider crosses." src="docs/images/review-light.webp" width="900">
+</picture>
 
-## Quick Start (Local – MP4 file)
+</div>
 
-### 1. Install dependencies
+## ✨ What you get
+
+- **Order and times:** every rider who crosses the line, timed between frames, with the gap to the winner.
+- **Plate numbers, read for you:** several frames per rider vote on the number. Anything doubtful is marked *Needs review* instead of guessed.
+- **Fast review:** type the plate, press Enter, and the next doubtful rider opens. Step through the frames to settle a close finish.
+- **Full manual control:** reorder, merge duplicates, add a missed rider. Every change is logged.
+- **Your camera's video:** MP4, MOV (including iPhone HEVC), MKV and more, or a live RTMP/RTSP stream.
+- **Results out:** CSV or JSON, on the spot.
+
+## 🚀 Quick start
+
+You need Python 3.11+, Node 22 and `make`. FFmpeg is only needed for live streams.
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+git clone https://github.com/amirandap/amp-bmxfinishline.git
+cd amp-bmxfinishline
+make setup    # installs everything and builds the web UI (about 1-2 GB, once)
+make run      # http://localhost:8000
 ```
 
-> **GPU**: If you have a CUDA GPU, install the GPU version of PaddlePaddle and set `device: "cuda:0"` in `config.yaml`.
+**No video at hand?** `make demo` creates `data/demo_race.mp4`: four numbered riders, two of them 150 ms apart. Upload it and follow the steps on screen.
 
-### 2. Start the server
+<details>
+<summary><b>Prefer Docker?</b></summary>
 
 ```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+make docker            # SQLite
+make docker-postgres   # PostgreSQL
 ```
 
-### 3. Create a race
+The image includes the detection and OCR models, so it works at a track with no internet. Results stay in `./data`.
+
+- To make the demo clip: `docker compose exec backend python scripts/make_demo_clip.py`
+- On Linux, if `id -u` doesn't print `1000`, set `APP_UID` and `APP_GID` in `.env`.
+- Docker opens port 8000 to your whole network, and the app has no login. Keep it off networks you don't trust.
+
+</details>
+
+<details>
+<summary><b>Use it from a phone or tablet at the track</b></summary>
 
 ```bash
-curl -X POST http://localhost:8000/races \
-  -H "Content-Type: application/json" \
-  -d '{"name": "Sunday Crit Race"}'
+make run HOST=0.0.0.0
 ```
 
-Response: `{"id": "a1b2c3d4e5f6", "name": "Sunday Crit Race", ...}`
+Then open `http://<your-laptop's-IP>:8000` on the same Wi-Fi.
 
-### 4. Set calibration
+> [!WARNING]
+> There is no login. Anyone on that network can see, change and delete races. Use a network you trust, and don't expose it to the internet.
 
-You need to know the pixel coordinates for your camera setup.
+</details>
+
+<details>
+<summary><b>NVIDIA GPU</b></summary>
 
 ```bash
-RACE_ID="a1b2c3d4e5f6"
-
-curl -X POST http://localhost:8000/races/$RACE_ID/calibration \
-  -H "Content-Type: application/json" \
-  -d '{
-    "roi_polygon": [[100,100],[1800,100],[1800,900],[100,900]],
-    "finish_line": [[960,100],[960,900]],
-    "reading_zone": [[400,200],[700,200],[700,600],[400,600]]
-  }'
+make setup TORCH_INDEX=https://download.pytorch.org/whl/cu132
 ```
 
-**Tips:**
-- `roi_polygon` – define the region where riders appear (avoids false detections from spectators, etc.)
-- `finish_line` – the two endpoints of the finish line in the video frame
-- `reading_zone` (optional) – rectangle where bib numbers are typically visible; improves OCR accuracy
+Pick the index that matches your driver at [pytorch.org](https://pytorch.org/get-started/locally/). CUDA builds haven't been tested in this project yet.
 
-### 5. Start processing an MP4
+</details>
 
-```bash
-curl -X POST http://localhost:8000/races/$RACE_ID/process/start \
-  -H "Content-Type: application/json" \
-  -d '{"input_type": "file", "input": "/path/to/race_video.mp4"}'
+## 🚴 Race day in six steps
+
+| | Step | What you do |
+|:-:|---|---|
+| 1 | **Create** | Name the race: *Boys 12 – Final*. |
+| 2 | **Video** | Upload the clip, or enter a stream address. |
+| 3 | **Calibrate** | Check the suggested finish line, or drag it into place. Outline the track to ignore spectators. |
+| 4 | **Process** | Press start. Riders appear as they are found. |
+| 5 | **Review** | Settle the plates marked *Needs review*. |
+| 6 | **Export** | Download the CSV or JSON. |
+
+<table>
+<tr>
+<td width="68%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/calibrate-dark.webp">
+  <img alt="Calibration screen: the finish line and track area drawn over a video frame." src="docs/images/calibrate-light.webp">
+</picture>
+</td>
+<td>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/review-phone-dark.webp">
+  <img alt="The finish order on a phone." src="docs/images/review-phone-light.webp">
+</picture>
+</td>
+</tr>
+<tr>
+<td align="center"><sub>Calibrate on a frame of your own video</sub></td>
+<td align="center"><sub>Review from your phone</sub></td>
+</tr>
+</table>
+
+<sub>The screenshots show drawn sample riders and sample results.</sub>
+
+### 🎥 Filming tips
+
+These matter more than any setting:
+
+- **Fix the camera.** Use a tripod. If it moves, calibrate again; the app warns you when it notices.
+- **Film from a little height and slightly in front of the line.** From the side, a rider can hide completely behind another one.
+- **Film at 60 fps or more**, with a fast shutter so the plates stay sharp.
+- **Show at least a second of approach.** That is when the plates face the camera.
+
+## 🧠 How it works
+
+```mermaid
+flowchart LR
+    V["🎥 Video file<br/>or live stream"] --> D["Detect and track<br/><i>YOLOv8 + ByteTrack</i>"]
+    D --> C["Crossing<br/><i>time between frames</i>"]
+    C --> Q[["Queue<br/><i>in crossing order</i>"]]
+    Q --> O["Read the plate<br/><i>EasyOCR, frames vote</i>"]
+    O --> DB[("SQLite or<br/>PostgreSQL")]
+    DB --> API["FastAPI"]
+    API -->|WebSocket| UI["🖥️ Web UI"]
+    UI -->|corrections| API
 ```
 
-### 6. Check status
+- **Close finishes:** every rider counts, however small the gap. YOLO sees a rider and their bike as two objects, so matching pairs are joined into one crossing.
+- **Timing never waits for reading:** the position is set at the line, and plates are read afterwards on a separate thread.
+- **Doubt stays visible:** if two numbers are nearly tied, or one is part of the other (`8` and `88`), the rider goes to review.
+- **It learns within a race:** confirmed plates become references that give later readings a second opinion.
 
-```bash
-curl http://localhost:8000/races/$RACE_ID/process/status
-```
+## 🎯 Accuracy and limits
 
-### 7. View arrivals
+> [!IMPORTANT]
+> This has been tested on **synthetic clips only**, not yet on real race footage. Check the results against your video before you publish them.
 
-```bash
-curl http://localhost:8000/races/$RACE_ID/arrivals
-```
+| Test (YOLOv8n and EasyOCR, 4 CPU cores) | Riders found | Order | Plates |
+|---|:-:|:-:|:-:|
+| Demo clip, two riders 150 ms apart in different lanes | 4 of 4 | ✅ | 4 of 4 |
+| Side-on cyclists, about 0.6 s apart | 4 of 4 | ✅ | 4 of 4 |
+| Side-on cyclists, 100–200 ms apart, one half hidden | **3 of 4** | – | – |
 
-### 8. Export results
+- **Hidden riders can be missed.** In the last test YOLOv8n merged two overlapping riders into one. Film from a higher angle, try a larger model, and use **Add a rider** when someone is missing.
+- **Live video needs power.** On those 4 CPU cores, detection took about 85–175 ms per frame, so 30 fps live needs a GPU or a lower frame rate. Uploaded files just take longer: the 5.5 s demo clip took 16 s.
+- **Not for official results on its own.** It isn't certified timing equipment.
 
-```bash
-# CSV
-curl -o results.csv http://localhost:8000/races/$RACE_ID/export.csv
+## ⚙️ Configuration
 
-# JSON
-curl http://localhost:8000/races/$RACE_ID/export.json
-```
+Defaults are in [`config.yaml`](config.yaml), with comments. To override one, copy [`.env.example`](.env.example) to `.env` or set `FINISHLINE_<SECTION>_<FIELD>`.
 
----
-
-## Quick Start (RTMP Stream)
-
-### Prerequisites
-
-- FFmpeg installed on the host (or use the Docker image which includes it)
-- An RTMP server (e.g., Nginx-RTMP, OBS streaming to `rtmp://host/live/stream`)
-
-### Start processing
-
-```bash
-curl -X POST http://localhost:8000/races/$RACE_ID/process/start \
-  -H "Content-Type: application/json" \
-  -d '{"input_type": "rtmp", "input": "rtmp://your-server/live/stream"}'
-```
-
-The backend invokes FFmpeg as a subprocess to consume the RTMP stream and pipe raw frames. Ensure the FFmpeg binary is accessible in `$PATH`.
-
-### Stop processing
-
-```bash
-curl -X POST http://localhost:8000/races/$RACE_ID/process/stop
-```
-
----
-
-## Manual Corrections
-
-### Edit a bib number
-
-```bash
-curl -X PATCH http://localhost:8000/races/$RACE_ID/arrivals/$ARRIVAL_ID \
-  -H "Content-Type: application/json" \
-  -d '{"bib": "42", "status": "MANUAL_OK"}'
-```
-
-### Reorder arrivals
-
-```bash
-curl -X POST http://localhost:8000/races/$RACE_ID/arrivals/reorder \
-  -H "Content-Type: application/json" \
-  -d '{"arrival_ids_in_order": ["id3", "id1", "id2"]}'
-```
-
-### Merge duplicate arrivals
-
-```bash
-curl -X POST http://localhost:8000/races/$RACE_ID/arrivals/merge \
-  -H "Content-Type: application/json" \
-  -d '{"keep_id": "id1", "merge_id": "id2", "bib": "7"}'
-```
-
----
-
-## Docker
-
-### Build and run (SQLite)
-
-```bash
-docker compose up --build
-```
-
-### With Postgres
-
-Uncomment the `postgres` service and `DATABASE_URL` environment variable in `docker-compose.yml`, then:
-
-```bash
-docker compose up --build
-```
-
----
-
-## Configuration
-
-All settings are in `config.yaml`. Override any value with environment variables prefixed `FINISHLINE_`:
-
-| Env var | Example | Description |
+| Setting | Default | Change it when |
 |---|---|---|
-| `DATABASE_URL` | `postgresql://user:pass@host/db` | Database connection string |
-| `FINISHLINE_YOLO_MODEL` | `yolov8s.pt` | YOLO model name/path |
-| `FINISHLINE_YOLO_CONFIDENCE` | `0.5` | Detection confidence threshold |
-| `FINISHLINE_CROSSING_COOLDOWN_SECONDS` | `3.0` | Min seconds between finish events |
-| `FINISHLINE_BURST_FRAMES_BEFORE` | `15` | Frames to capture before crossing |
-| `FINISHLINE_OCR_ZOOM_SCALE` | `3.0` | Digital zoom factor for bib crops |
+| `crossing.crossing_point` | `bottom_center` | Filming from the side. Use `front_right` if riders move left to right, `front_left` if right to left: it times the front wheel. |
+| `crossing.crossing_direction` | `any` | People also walk back across the line. |
+| `yolo.model` | `yolov8n.pt` | Riders are missed. `yolov8s.pt` or `rtdetr-l.pt` are slower and more accurate. |
+| `yolo.device` | automatic | You want to force `cpu` or `cuda:0`. |
+| `ocr.max_digits` | `3` | Your plates have more digits. |
+| `ocr.confidence_threshold` | `0.55` | You want more (higher) or fewer (lower) plates sent to review. |
+| `DATABASE_URL` | SQLite in `data/` | You use PostgreSQL. |
 
----
+Leave `crossing.cooldown_seconds` at `0`. Any higher value drops riders who finish close together.
 
-## Running Tests
+## 🔌 API
 
-```bash
-pip install pytest httpx pytest-asyncio
-pytest -v
-```
-
-Tests cover:
-- **Geometry**: point-in-polygon, side-of-line, crossing detection
-- **OCR fusion**: weighted voting, tie-breaking, edge cases
-- **Crossing detector**: single crossing, dedup, cooldown
-
----
-
-## Web UI
-
-A lightweight dashboard is available at the root path (`/`). It allows you to create and select races, enter calibration JSON, start/stop processing, view current status, and manage arrivals. The UI remains a simple vanilla interface but is now managed with [Vite](https://vitejs.dev/) for better development experience.
-
-### Frontend development
-
-The UI source lives under `app/frontend`. To start a dev server with hot reload:
+Everything the UI does goes through the API. Interactive docs: **http://localhost:8000/docs**
 
 ```bash
-cd app/frontend
-npm install      # only needed first time or when package.json changes
-npm run dev
+API=http://localhost:8000
+RACE=$(curl -s --json '{"name": "Boys 12 - Final"}' $API/races | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+
+VIDEO=$(curl -s -F file=@data/demo_race.mp4 $API/races/$RACE/upload | python3 -c 'import json,sys; print(json.load(sys.stdin)["path"])')
+curl --json '{"finish_line": [[700,330],[700,719]], "roi_polygon": [[0,210],[1280,210],[1280,720],[0,720]]}' $API/races/$RACE/calibration
+curl --json "{\"input_type\": \"file\", \"input\": \"$VIDEO\"}" $API/races/$RACE/process/start
+
+curl $API/races/$RACE/process/status     # wait for "finished"
+curl $API/races/$RACE/export.csv
 ```
 
-Open `http://localhost:5173/` in your browser during development; API requests will be proxied to the backend (start the FastAPI app separately on port 8000).
+<details>
+<summary><b>All endpoints</b></summary>
 
-To build production assets which FastAPI serves from `/static`:
-
-```bash
-cd app/frontend
-npm run build
-```
-
-Built files are emitted to `app/frontend/static` and will be automatically mounted by the backend.
-
-
-## Quick Start (Local – MP4 file)
-
-## API Reference
-
-| Method | Endpoint | Description |
+| Method | Path | |
 |---|---|---|
-| `POST` | `/races` | Create a race |
-| `GET` | `/races/{id}` | Get race details |
-| `GET` | `/races/{id}/calibration` | Get calibration |
-| `POST` | `/races/{id}/calibration` | Set calibration |
-| `POST` | `/races/{id}/process/start` | Start video processing |
-| `POST` | `/races/{id}/process/stop` | Stop processing |
-| `GET` | `/races/{id}/process/status` | Processing status |
-| `GET` | `/races/{id}/arrivals` | List arrivals (sorted) |
-| `PATCH` | `/races/{id}/arrivals/{aid}` | Edit bib/status |
-| `POST` | `/races/{id}/arrivals/reorder` | Manual reorder |
-| `POST` | `/races/{id}/arrivals/merge` | Merge duplicates |
-| `GET` | `/races/{id}/export.csv` | Export CSV |
-| `GET` | `/races/{id}/export.json` | Export JSON |
-| `GET` | `/health` | Health check |
+| `GET` `POST` | `/races` | List, create |
+| `GET` `PATCH` `DELETE` | `/races/{id}` | Read, rename, delete with its files |
+| `POST` | `/races/{id}/upload` | Upload a video |
+| `GET` | `/races/{id}/frame?t_ms=0` | One video frame as JPEG |
+| `GET` `POST` | `/races/{id}/calibration` | Read, save |
+| `POST` | `/races/{id}/calibration/auto-detect` | Suggest a finish line |
+| `POST` | `/races/{id}/calibration/reset` | Back to defaults |
+| `POST` | `/races/{id}/process/start` · `/stop` | Start, stop |
+| `GET` | `/races/{id}/process/status` | Progress |
+| `GET` `POST` | `/races/{id}/arrivals` | List, add a missed rider |
+| `PATCH` `DELETE` | `/races/{id}/arrivals/{aid}` | Correct, delete |
+| `POST` | `/races/{id}/arrivals/reorder` · `/merge` | Change the order, join duplicates |
+| `GET` | `/races/{id}/arrivals/{aid}/image` · `/crop` · `/burst` | Evidence frames |
+| `GET` `POST` | `/races/{id}/arrivals/{aid}/feedback` | Confirmed-plate references |
+| `GET` | `/races/{id}/export.csv` · `/export.json` | Results |
+| `GET` | `/races/{id}/audit` | Change log |
+| `GET` | `/health` · `/health/ready` | Health checks |
+| `WS` | `/races/{id}/ws/log` | Live `status`, `arrival` and `error` events |
 
-Interactive docs: `http://localhost:8000/docs`
+</details>
 
----
+<details>
+<summary><b>Live streams</b></summary>
 
-## Known Limitations & Tips
+```bash
+curl --json '{"input_type": "rtmp", "input": "rtmp://192.168.1.20/live/finish", "options": {"fps": 15}}' \
+  $API/races/$RACE/process/start
+```
 
-1. **Camera position**: calibration is per-race; always update `roi_polygon` and `finish_line` when the camera moves.
-2. **Bib readability**: OCR accuracy depends heavily on bib size, font, and camera angle. Use `reading_zone` to constrain the search area and increase `zoom_scale` for distant cameras.
-3. **Group finishes**: with 2–3 riders finishing together, the tracker may briefly lose IDs. The cooldown parameter helps prevent duplicates; use the merge API for remaining issues.
-4. **YOLO model**: the default `yolov8n.pt` (nano) is fast but less accurate. For better detection, try `yolov8s.pt` or `yolov8m.pt`.
-5. **RTMP latency**: FFmpeg piping adds ~1–2 seconds of latency. For live timing this is acceptable at grassroots level.
-6. **CPU vs GPU**: all defaults are CPU-friendly. For faster processing, use a CUDA GPU and set `device: "cuda:0"` in config.
-7. **SQLite concurrency**: SQLite handles one writer at a time. For multi-race concurrent processing, switch to Postgres.
+`input` accepts `rtmp`, `rtmps`, `rtsp`, `http`, `https` and `srt` addresses. The size and frame rate are detected when you leave them out. Streaming has only been tested with a local file through the same FFmpeg path, so try your setup before race day.
+
+</details>
+
+## 🛠 Development
+
+```bash
+make dev     # API on :8000, UI with live reload on :5173
+make test    # backend and UI tests (no GPU or models needed)
+make lint
+make help    # everything else
+```
+
+```text
+app/
+├── api/         HTTP and WebSocket endpoints
+├── core/        detection, crossing, OCR and the processing pipeline
+├── frontend/    web UI (vanilla JS modules, Vite)
+└── models/      tables and ranking
+migrations/      database schema, applied on startup
+scripts/         demo clip, OCR debugging
+tests/
+demo.html        standalone in-browser demo; needs `make onnx` for the bike filter
+```
+
+After changing a table, create a migration with `.venv/bin/alembic revision --autogenerate -m "what changed"` and commit it.
+
+## 📄 License
+
+This repository has no license file yet, so all rights are reserved by its owner. The detector it uses, [Ultralytics YOLO](https://github.com/ultralytics/ultralytics), is AGPL-3.0 or commercially licensed; check its terms before you distribute this or offer it as a service.
