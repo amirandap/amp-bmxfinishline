@@ -15,15 +15,14 @@ venv/
 env/
 ENV/
 
-# Database & data outputs
-data/finishline.db
-data/finishline.db-shm
-data/finishline.db-wal
-data/outputs/
+# Database, uploads & outputs (only the placeholder is tracked)
+data/*
+!data/.gitkeep
 
 # Model weights
 *.pt
 *.onnx
+*.torchscript
 
 # IDE
 .idea/
@@ -34,6 +33,7 @@ data/outputs/
 
 # Testing / coverage
 .pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 
@@ -46,9 +46,6 @@ htmlcov/
 app/frontend/node_modules/
 app/frontend/dist/
 
-# Alembic generated migrations
-migrations/versions/*.py
-
 # Video / media files (typically large; store outside the repo)
 videos/
 *.mp4
@@ -57,6 +54,7 @@ videos/
 *.avi
 *.mkv
 *.m4v
+*.webm
 
 # Logs / temp
 *.log

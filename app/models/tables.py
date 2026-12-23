@@ -15,7 +15,6 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     JSON,
-    Enum as SAEnum,
 )
 from sqlalchemy.orm import relationship
 
@@ -26,6 +25,11 @@ def _uuid() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def _utcnow() -> datetime.datetime:
+    """Current UTC time without tzinfo: the columns are naive and hold UTC."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
 # ── Race ────────────────────────────────────────────────────────────
 
 class Race(Base):
@@ -33,15 +37,19 @@ class Race(Base):
 
     id: str = Column(String(12), primary_key=True, default=_uuid)
     name: str = Column(String(256), nullable=False)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
 
     # calibration stored as JSON
     roi_polygon = Column(JSON, nullable=True)       # [[x,y], ...]
     finish_line = Column(JSON, nullable=True)        # [[x1,y1],[x2,y2]]
     reading_zone = Column(JSON, nullable=True)       # [[x,y], ...] or null
 
+    # Server path of the last uploaded / processed video
+    video_path = Column(Text, nullable=True)
+
     arrivals = relationship("Arrival", back_populates="race", cascade="all, delete-orphan")
     audit_logs = relationship("AuditLog", back_populates="race", cascade="all, delete-orphan")
+    feedback = relationship("BibFeedback", back_populates="race", cascade="all, delete-orphan")
 
 
 # ── Arrival ─────────────────────────────────────────────────────────
@@ -66,6 +74,8 @@ class Arrival(Base):
     # Evidence paths
     crossing_frame_path: Optional[str] = Column(Text, nullable=True)
     burst_dir: Optional[str] = Column(Text, nullable=True)
+    bib_crop_path: Optional[str] = Column(Text, nullable=True)  # best bib crop saved by the pipeline
+    bbox = Column(JSON, nullable=True)  # [x1, y1, x2, y2] at the crossing frame
 
     merged_into: Optional[str] = Column(String(12), nullable=True)
 
@@ -95,9 +105,9 @@ class BibFeedback(Base):
     crop_path: Optional[str] = Column(Text, nullable=True)
     # Compact feature vector stored as a JSON list of floats (e.g. 256-bin histogram)
     feature_vector = Column(JSON, nullable=True)
-    confirmed_at = Column(DateTime, default=datetime.datetime.utcnow)
+    confirmed_at = Column(DateTime, default=_utcnow)
 
-    race = relationship("Race")
+    race = relationship("Race", back_populates="feedback")
 
 
 # ── Audit log ───────────────────────────────────────────────────────
@@ -110,6 +120,6 @@ class AuditLog(Base):
     arrival_id: Optional[str] = Column(String(12), nullable=True)
     action: str = Column(String(64), nullable=False)
     detail = Column(JSON, nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
 
     race = relationship("Race", back_populates="audit_logs")

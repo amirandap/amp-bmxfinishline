@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
+import weakref
 
 import cv2
 import numpy as np
+import yaml
 from ultralytics import YOLO
 
 from app.config import AppConfig
@@ -13,6 +17,13 @@ from app.core.geometry import point_in_polygon, polygon_mask
 from app.core.types import Detection
 
 logger = logging.getLogger(__name__)
+
+
+def _remove_file(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 class Detector:
@@ -25,6 +36,9 @@ class Detector:
         if device:
             self._model.to(device)
         self._tracker_cfg = self._build_tracker_yaml(cfg)
+        self._cleanup = weakref.finalize(self, _remove_file, self._tracker_cfg)
+        self._mask: np.ndarray | None = None
+        self._mask_key: tuple | None = None
         logger.info(
             "Detector ready  model=%s  tracker=%s  device=%s",
             cfg.yolo.model, cfg.tracker.type, device or "auto",
@@ -34,24 +48,41 @@ class Detector:
     # We write a temp YAML so we can customise params.
     @staticmethod
     def _build_tracker_yaml(cfg: AppConfig) -> str:
-        import tempfile, yaml
-
-        tracker_type = cfg.tracker.type
+        # Every key the tracker class reads has to be there: a custom file replaces
+        # ultralytics' own bytetrack.yaml / botsort.yaml instead of extending it.
         tracker_dict = {
-            "tracker_type": tracker_type,
+            "tracker_type": cfg.tracker.type,
             "track_high_thresh": cfg.tracker.track_high_thresh,
             "track_low_thresh": cfg.tracker.track_low_thresh,
-            "new_track_thresh": cfg.tracker.new_track_thresh,
+            "new_track_thresh": max(cfg.tracker.new_track_thresh, cfg.yolo.confidence),
             "track_buffer": cfg.tracker.track_buffer,
             "match_thresh": cfg.tracker.match_thresh,
-            # Required by newer ultralytics versions regardless of tracker type
-            "fuse_score": tracker_type == "botsort",
-            "with_reid": False,  # disable re-id model unless explicitly needed
+            "fuse_score": True,
         }
-        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False)
-        yaml.dump(tracker_dict, tmp)
-        tmp.flush()
+        if cfg.tracker.type == "botsort":
+            tracker_dict.update(
+                gmc_method="none",  # the finish-line camera stands still
+                proximity_thresh=0.5,
+                appearance_thresh=0.8,
+                with_reid=False,
+                model="auto",
+            )
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix="finishline-tracker-", suffix=".yaml", delete=False
+        ) as tmp:
+            yaml.dump(tracker_dict, tmp)
         return tmp.name
+
+    def close(self) -> None:
+        """Delete the temporary tracker config."""
+        self._cleanup()
+
+    def _roi_mask(self, frame: np.ndarray, roi_polygon: list[list[float]]) -> np.ndarray:
+        key = (frame.shape[:2], tuple(map(tuple, roi_polygon)))
+        if key != self._mask_key:
+            self._mask = polygon_mask(frame.shape, roi_polygon)
+            self._mask_key = key
+        return self._mask
 
     def detect_and_track(
         self,
@@ -62,13 +93,15 @@ class Detector:
         # Optionally mask frame outside ROI to reduce false positives
         input_frame = frame
         if roi_polygon:
-            mask = polygon_mask(frame.shape, roi_polygon)
-            input_frame = cv2.bitwise_and(frame, frame, mask=mask)
+            input_frame = cv2.bitwise_and(frame, frame, mask=self._roi_mask(frame, roi_polygon))
 
         results = self._model.track(
             input_frame,
             persist=True,
-            conf=self._cfg.yolo.confidence,
+            # The tracker gets the weak detections too: it only uses them to keep an
+            # existing track alive (motion blur, a rider half hidden by another one).
+            # Starting a track takes yolo.confidence, see _build_tracker_yaml.
+            conf=min(self._cfg.yolo.confidence, self._cfg.tracker.track_low_thresh),
             iou=self._cfg.yolo.iou,
             classes=self._cfg.yolo.classes,
             tracker=self._tracker_cfg,

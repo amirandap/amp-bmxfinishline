@@ -1,21 +1,33 @@
-"""Race CRUD + calibration endpoints."""
+"""Race CRUD, calibration, calibration-frame and audit-log endpoints."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import logging
+import shutil
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
+from app.api.common import audit, find_video, get_race_or_404, race_dir
 from app.models import get_db
-from app.models.tables import Race
+from app.models.tables import AuditLog, Race
 from app.schemas import (
-    RaceCreate,
-    RaceOut,
+    AuditOut,
+    AutoDetectIn,
     CalibrationIn,
     CalibrationOut,
-    AutoDetectIn,
+    RaceCreate,
+    RaceOut,
+    RacePatch,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/races", tags=["races"])
+
+# How long DELETE waits for the pipeline to finish its current frame and OCR
+_STOP_TIMEOUT_S = 30.0
 
 
 def _default_calibration(width: int = 1280, height: int = 720) -> dict:
@@ -43,7 +55,6 @@ def _default_calibration(width: int = 1280, height: int = 720) -> dict:
 @router.get("", response_model=list[RaceOut])
 def list_races(db: Session = Depends(get_db)):
     """Return all races ordered by creation date descending."""
-    from sqlalchemy import desc
     return db.query(Race).order_by(desc(Race.created_at)).all()
 
 
@@ -68,6 +79,8 @@ def create_race(
         reading_zone=calib["reading_zone"],
     )
     db.add(race)
+    db.flush()  # assigns the id
+    audit(db, race.id, "create_race", {"name": race.name, "width": width, "height": height})
     db.commit()
     db.refresh(race)
     return race
@@ -75,76 +88,127 @@ def create_race(
 
 @router.get("/{race_id}", response_model=RaceOut)
 def get_race(race_id: str, db: Session = Depends(get_db)):
-    race = db.get(Race, race_id)
-    if not race:
-        raise HTTPException(404, "Race not found")
+    return get_race_or_404(db, race_id)
+
+
+@router.patch("/{race_id}", response_model=RaceOut)
+def rename_race(race_id: str, body: RacePatch, db: Session = Depends(get_db)):
+    race = get_race_or_404(db, race_id)
+    if body.name != race.name:
+        audit(db, race_id, "rename_race", {"name_old": race.name, "name_new": body.name})
+        race.name = body.name
+        db.commit()
     return race
 
 
 @router.delete("/{race_id}", status_code=204)
 def delete_race(race_id: str, db: Session = Depends(get_db)):
-    """Delete a race and all its arrivals / audit logs (cascade)."""
-    from app.core.pipeline import get_pipeline, stop_pipeline
-    pipe = get_pipeline(race_id)
-    if pipe and pipe.status.state == "running":
-        stop_pipeline(race_id)
-    race = db.get(Race, race_id)
-    if not race:
-        raise HTTPException(404, "Race not found")
+    """Delete a race: its rows, its uploads and all saved evidence images."""
+    from app.core.pipeline import remove_pipeline, stop_pipeline
+
+    race = get_race_or_404(db, race_id)
+    # The pipeline inserts arrivals from its own thread.  Deleting under it would
+    # hit the foreign key, or leave a thread writing files for a race that is gone.
+    if not stop_pipeline(race_id, wait=_STOP_TIMEOUT_S):
+        raise HTTPException(409, "Processing is still stopping – try again in a moment")
+    remove_pipeline(race_id)
+
+    # Arrivals written after this session loaded the race must be cascaded too
+    db.expire_all()
+    name = race.name
     db.delete(race)
     db.commit()
+    # The audit rows go with the race, so this line is the only record of it
+    logger.info("Race deleted  id=%s  name=%r", race_id, name)
+
+    folder = race_dir(race_id)
+    shutil.rmtree(folder, ignore_errors=True)
+    if folder.exists():
+        logger.warning("Could not delete everything in %s", folder)
+
+
+# ── Audit log ───────────────────────────────────────────────────────
+
+@router.get("/{race_id}/audit", response_model=list[AuditOut])
+def get_audit_log(
+    race_id: str,
+    limit: int = Query(100, ge=1, le=1000),
+    db: Session = Depends(get_db),
+):
+    """What was changed in this race, newest first."""
+    get_race_or_404(db, race_id)
+    return (
+        db.query(AuditLog)
+        .filter(AuditLog.race_id == race_id)
+        .order_by(desc(AuditLog.id))
+        .limit(limit)
+        .all()
+    )
+
+
+# ── Calibration frame ───────────────────────────────────────────────
+
+@router.get("/{race_id}/frame", response_class=Response, responses={200: {"content": {"image/jpeg": {}}}})
+def get_frame(
+    race_id: str,
+    t_ms: float = Query(0.0, ge=0, allow_inf_nan=False, description="Position in the video; past the end gives the last frame"),
+    path: str | None = Query(None, description="Server-side video path; default: the race's last video"),
+    db: Session = Depends(get_db),
+):
+    """One video frame as JPEG at full source resolution, for drawing calibration on.
+
+    Decoded here because browsers can't play every camera format (iPhone HEVC .MOV).
+    """
+    import cv2
+    from app.core.linefinder import extract_frame
+
+    race = get_race_or_404(db, race_id)
+    wanted = path or race.video_path
+    if not wanted:
+        raise HTTPException(404, "This race has no video yet – upload one first")
+    video = find_video(wanted)
+    if video is None:
+        raise HTTPException(404, f"Video file not found on server: {wanted!r}")
+
+    frame = extract_frame(video, t_ms=t_ms)
+    if frame is None:
+        raise HTTPException(422, "Could not read a frame from this video")
+    ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if not ok:
+        raise HTTPException(500, "Could not encode the frame")
+
+    height, width = frame.shape[:2]
+    return Response(
+        jpeg.tobytes(),
+        media_type="image/jpeg",
+        headers={
+            "X-Frame-Width": str(width),
+            "X-Frame-Height": str(height),
+            # Same URL, different picture once another video is uploaded
+            "Cache-Control": "no-cache",
+        },
+    )
 
 
 # ── Calibration ─────────────────────────────────────────────────────
 
 @router.get("/{race_id}/calibration", response_model=CalibrationOut)
 def get_calibration(race_id: str, db: Session = Depends(get_db)):
-    race = db.get(Race, race_id)
-    if not race:
-        raise HTTPException(404, "Race not found")
-    return CalibrationOut(
-        roi_polygon=race.roi_polygon,
-        finish_line=race.finish_line,
-        reading_zone=race.reading_zone,
-    )
+    return get_race_or_404(db, race_id)
 
 
 @router.post("/{race_id}/calibration", response_model=CalibrationOut)
 def set_calibration(race_id: str, body: CalibrationIn, db: Session = Depends(get_db)):
-    race = db.get(Race, race_id)
-    if not race:
-        raise HTTPException(404, "Race not found")
-
-    # Validate finish line has exactly 2 points
-    if len(body.finish_line) != 2:
-        raise HTTPException(422, "finish_line must have exactly 2 points")
-    for pt in body.finish_line:
-        if len(pt) != 2:
-            raise HTTPException(422, "Each finish_line point must be [x, y]")
-
-    # Validate ROI polygon has >= 3 points
-    if len(body.roi_polygon) < 3:
-        raise HTTPException(422, "roi_polygon must have at least 3 points")
-    for pt in body.roi_polygon:
-        if len(pt) != 2:
-            raise HTTPException(422, "Each roi_polygon point must be [x, y]")
-
-    if body.reading_zone:
-        for pt in body.reading_zone:
-            if len(pt) != 2:
-                raise HTTPException(422, "Each reading_zone point must be [x, y]")
+    race = get_race_or_404(db, race_id)
 
     race.roi_polygon = body.roi_polygon
     race.finish_line = body.finish_line
     race.reading_zone = body.reading_zone
+    audit(db, race_id, "set_calibration", body.model_dump())
     db.commit()
     db.refresh(race)
 
-    return CalibrationOut(
-        roi_polygon=race.roi_polygon,
-        finish_line=race.finish_line,
-        reading_zone=race.reading_zone,
-    )
+    return race
 
 
 @router.post("/{race_id}/calibration/auto-detect", response_model=CalibrationOut)
@@ -155,31 +219,29 @@ def auto_detect_calibration(
 ):
     """Run LSD-based finish-line detection on a video frame and optionally save.
 
-    The server opens *video_path* (relative to the working directory; a
-    leading ``/`` is stripped), samples ``frame_no``, detects the best
-    near-horizontal (or near-vertical) line segment, and—if ``save=True``—
-    persists it as the race's ``finish_line``.
+    Samples ``t_ms`` (or ``frame_no``) of the video, detects the best near-horizontal (or
+    near-vertical) line segment, and—if ``save=True``—persists it as the race's
+    ``finish_line``.
     """
-    import os
     from app.core.linefinder import auto_calibrate_from_video
 
-    race = db.get(Race, race_id)
-    if not race:
-        raise HTTPException(404, "Race not found")
+    race = get_race_or_404(db, race_id)
 
-    # Normalise path: strip leading slash so relative paths work from cwd
-    video_path = body.video_path.lstrip("/")
-    if not os.path.isfile(video_path):
-        raise HTTPException(422, f"Video file not found on server: {video_path!r}")
+    wanted = body.video_path or race.video_path
+    if not wanted:
+        raise HTTPException(422, "This race has no video yet – upload one or pass video_path")
+    video_path = find_video(wanted)
+    if video_path is None:
+        raise HTTPException(422, f"Video file not found on server: {wanted!r}")
 
-    roi = tuple(body.roi_xywh) if body.roi_xywh else None
     result = auto_calibrate_from_video(
         video_path,
         frame_no=body.frame_no,
-        roi_xywh=roi,
+        t_ms=body.t_ms,
+        roi_xywh=tuple(body.roi_xywh) if body.roi_xywh else None,
         orientation=body.orientation,
         angle_thresh_deg=body.angle_thresh_deg,
-        expected_y_frac=tuple(body.expected_y_frac),
+        expected_y_frac=tuple(body.expected_y_frac) if body.expected_y_frac else None,
     )
 
     if result is None:
@@ -193,6 +255,10 @@ def auto_detect_calibration(
 
     if body.save:
         race.finish_line = finish_line
+        audit(db, race_id, "auto_detect_calibration", {
+            "finish_line": finish_line, "video_path": video_path, "frame_no": body.frame_no,
+            "t_ms": body.t_ms,
+        })
         db.commit()
         db.refresh(race)
 
@@ -216,17 +282,12 @@ def reset_calibration(
     The finish line is placed at the horizontal centre; the ROI covers the
     full frame.  Adjust from there using POST /races/{id}/calibration.
     """
-    race = db.get(Race, race_id)
-    if not race:
-        raise HTTPException(404, "Race not found")
+    race = get_race_or_404(db, race_id)
     calib = _default_calibration(width, height)
     race.finish_line = calib["finish_line"]
     race.roi_polygon = calib["roi_polygon"]
     race.reading_zone = calib["reading_zone"]
+    audit(db, race_id, "reset_calibration", {"width": width, "height": height})
     db.commit()
     db.refresh(race)
-    return CalibrationOut(
-        roi_polygon=race.roi_polygon,
-        finish_line=race.finish_line,
-        reading_zone=race.reading_zone,
-    )
+    return race

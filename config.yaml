@@ -1,9 +1,11 @@
 # ─── Grassroot Finishline Backend – Default Configuration ───
-# Override any value with env vars prefixed FINISHLINE_
-# e.g. FINISHLINE_YOLO_MODEL=yolov8s.pt
+# Override any value with env vars named FINISHLINE_<SECTION>_<FIELD>, in the
+# environment or in a .env file, e.g.
+#   FINISHLINE_YOLO_MODEL=yolov8s.pt
+#   FINISHLINE_OCR_EXTRA_SCALES=1.0,1.5
 
 database:
-  url: "sqlite:///data/finishline.db"   # or postgres://user:pass@host/db
+  url: "sqlite:///data/finishline.db"   # or postgresql://user:pass@host/db
 
 yolo:
   # Recommended model progression:
@@ -12,7 +14,7 @@ yolo:
   #   rtdetr-l.pt  – RT-DETRv2 via ultralytics, best accuracy, real-time capable
   #   rtdetr-x.pt  – full RT-DETRv2, highest accuracy, needs GPU
   model: "yolov8n.pt"
-  confidence: 0.40              # detection confidence threshold
+  confidence: 0.40              # confidence needed to start tracking an object
   iou: 0.45                     # NMS IoU threshold
   # COCO class IDs: 0=person, 1=bicycle
   # Include bicycle (1) so the bike bbox bottom-center acts as a front-wheel proxy
@@ -21,14 +23,24 @@ yolo:
 
 tracker:
   type: "bytetrack"             # bytetrack or botsort
-  track_high_thresh: 0.5
-  track_low_thresh: 0.1
-  new_track_thresh: 0.6
+  # Keep these two at or below yolo.confidence, or riders detected in between never
+  # get a track and never finish.
+  track_high_thresh: 0.4
+  new_track_thresh: 0.4
+  track_low_thresh: 0.1         # weak detections only keep an existing track alive
   track_buffer: 30
   match_thresh: 0.8
 
 crossing:
-  cooldown_seconds: 2.0         # min gap between two finish events (global throttle)
+  # Minimum gap between ANY two finish events.  Leave at 0: riders finish
+  # 50-300 ms apart, and everyone inside the gap is dropped.
+  cooldown_seconds: 0.0
+  # YOLO sees one rider as two objects (person + bicycle).  Two crossings count as
+  # one rider when the boxes overlap by more than this fraction.  0 = off.
+  dedup_overlap: 0.5
+  # The finish line is endless by default.  Set a number to ignore crossings of
+  # its extension: 0 = only between the end points, 0.1 = up to 10% beyond them.
+  line_margin: null
   # Direction filter – prevents false crossings from riders/marshals walking back.
   # "any"        – both directions (safest for initial setup / calibration)
   # "pos_to_neg" – rider crosses from positive (left) side to negative (right)
@@ -60,6 +72,20 @@ ocr:
   # resolutions maximises the chance of a correct read on varying video quality.
   # The primary zoom_scale is always included; extra_scales adds more passes.
   extra_scales: [0.5, 1.0, 1.5]
+
+camera:
+  check_interval: 100           # frames between camera-movement checks
+  displacement_threshold: 5.0   # image shift in source pixels that counts as movement
+
+rtmp:
+  # Fallback when neither the start request nor ffprobe tells the stream's size
+  width: 1920
+  height: 1080
+  fps: 30.0
+
+upload:
+  max_mb: 4096
+  extensions: [".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"]
 
 output:
   base_dir: "data/outputs"

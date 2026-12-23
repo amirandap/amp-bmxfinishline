@@ -8,18 +8,19 @@ Algorithm
 3. Convert to greyscale + Gaussian blur.
 4. Run LSD; if the OpenCV build does not include it, fall back to
    Canny → HoughLinesP.
-5. Pre-filter segments by angle and y-band (no length filter yet), then
+5. Pre-filter segments by angle and band (no length filter yet), then
    merge near-collinear fragments into longer composite segments.
 6. Apply length filter and score every surviving segment:
    - angle from horizontal must be < *angle_thresh_deg* (default 25 °)
    - length must be ≥ *min_length_frac* × crop-width (default 10 %)
-   - mid-point must lie within *expected_y_frac* vertical band of the crop
+   - mid-point must lie within the *expected_y_frac* band of the crop
 7. If the segment approach finds nothing, fall back to a horizontal
    edge-density scan: the row with the most Canny edge pixels is returned
    as a full-width finish line — robust for broken chalk on dirt / asphalt.
 
 For side-on cameras where the finish line appears **vertical** in the frame,
-pass ``orientation='vertical'``; the same scoring logic applies but rotated 90 °.
+pass ``orientation='vertical'``; the same scoring logic applies but rotated 90 °,
+so *expected_y_frac* is then a band across the frame (x) instead of down it (y).
 """
 
 from __future__ import annotations
@@ -34,21 +35,54 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
+# Where to look when the caller gives no expected_y_frac
+_DEFAULT_BAND: dict[str, tuple[float, float]] = {
+    "horizontal": (0.3, 0.95),
+    "vertical": (0.05, 0.95),
+}
+
+
 # ── Frame extraction ────────────────────────────────────────────────
 
-def extract_frame(video_path: str, frame_no: int = 0) -> np.ndarray | None:
-    """Read a single frame from *video_path*. Returns ``None`` on failure."""
+def extract_frame(video_path: str, frame_no: int = 0, t_ms: float | None = None) -> np.ndarray | None:
+    """Read a single frame from *video_path*. Returns ``None`` on failure.
+
+    The frame is picked by index, or by time when *t_ms* is given.  A position past
+    the end gives the last frame: the camera doesn't move, so any frame will do for
+    calibration.
+    """
     cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        logger.error("Cannot open video: %s", video_path)
+    try:
+        if not cap.isOpened():
+            logger.error("Cannot open video: %s", video_path)
+            return None
+
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if t_ms is not None and t_ms <= 0:
+            t_ms, frame_no = None, 0
+        by_time = t_ms is not None
+        wanted_index = int(t_ms * fps / 1000.0) if by_time else frame_no
+        if total <= 0 or wanted_index < total:
+            if by_time:
+                cap.set(cv2.CAP_PROP_POS_MSEC, t_ms)
+            elif frame_no > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
+            ok, frame = cap.read()
+            if ok:
+                return frame
+
+        # The frame count comes from the container and can be a few frames too high
+        for back in (1, 2, 3, 5, 10, 30, 60, max(total, 0)):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, total - back))
+            ok, frame = cap.read()
+            if ok:
+                logger.info("Position is past the end of %s; using the last frame", video_path)
+                return frame
+        logger.error("Could not read a frame from %s", video_path)
         return None
-    if frame_no > 0:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
-    ok, frame = cap.read()
-    cap.release()
-    if not ok:
-        logger.error("Could not read frame %d from %s", frame_no, video_path)
-    return frame if ok else None
+    finally:
+        cap.release()
 
 
 # ── Segment scoring ─────────────────────────────────────────────────
@@ -60,6 +94,20 @@ def _angle_from_axis(dx: float, dy: float, orientation: str) -> float:
         return abs(math.degrees(math.atan2(abs(dx), abs(dy) + 1e-9)))
     # horizontal: dy ≈ 0, dx >> 0
     return abs(math.degrees(math.atan2(abs(dy), abs(dx) + 1e-9)))
+
+
+def _band_position(
+    x1: float, y1: float, x2: float, y2: float,
+    crop_w: int, crop_h: int,
+    orientation: str,
+) -> float:
+    """Where the segment's mid-point sits across the target axis (0–1).
+
+    That is y for a horizontal finish line and x for a vertical one.
+    """
+    if orientation == "vertical":
+        return (x1 + x2) / 2.0 / (crop_w or 1)
+    return (y1 + y2) / 2.0 / (crop_h or 1)
 
 
 def _score_segment(
@@ -84,31 +132,30 @@ def _score_segment(
     if angle_deg > angle_thresh_deg:
         return None
 
-    # Hard filter: mid-point y-fraction inside expected band
-    mid_y = (y1 + y2) / 2.0
-    yf = mid_y / (crop_h or 1)
-    y_lo, y_hi = expected_y_frac
-    if not (y_lo <= yf <= y_hi):
+    # Hard filter: mid-point inside expected band
+    pos = _band_position(x1, y1, x2, y2, crop_w, crop_h, orientation)
+    lo, hi = expected_y_frac
+    if not (lo <= pos <= hi):
         return None
 
     # Continuous score (higher = better finish-line candidate)
     len_score   = length / (crop_w if orientation == "horizontal" else crop_h)
     align_score = 1.0 - angle_deg / (angle_thresh_deg + 1e-9)
-    band_centre = (y_lo + y_hi) / 2.0
-    band_half   = (y_hi - y_lo) / 2.0 + 1e-9
-    y_center    = 1.0 - abs(yf - band_centre) / band_half
+    band_centre = (lo + hi) / 2.0
+    band_half   = (hi - lo) / 2.0 + 1e-9
+    centre_score = 1.0 - abs(pos - band_centre) / band_half
 
-    return 0.6 * len_score + 0.3 * align_score + 0.1 * y_center
+    return 0.6 * len_score + 0.3 * align_score + 0.1 * centre_score
 
 
 # ── Line segment detection ──────────────────────────────────────────
 
 def _run_lsd(gray: np.ndarray) -> np.ndarray | None:
-    """Try OpenCV LSD; return N×1×4 array or None if unavailable."""
+    """Try OpenCV LSD; return N×1×4 (OpenCV 5: N×4) array or None if unavailable."""
     try:
         lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
         lines, *_ = lsd.detect(gray)
-        return lines  # shape (N, 1, 4) or None
+        return lines
     except (cv2.error, AttributeError):
         return None
 
@@ -183,11 +230,12 @@ def _merge_collinear(
 ) -> list[tuple[float, float, float, float]]:
     """Merge segments whose angles and positions are very close.
 
-    Simple greedy approach: sort by score descending, merge the rest into
-    the highest-scoring one if they are nearly co-linear.
+    Simple greedy approach: longest first, because a long segment gives a far
+    better direction to extend along than a short fragment does.
     """
     if len(segments) <= 1:
         return segments
+    segments = sorted(segments, key=lambda s: math.hypot(s[2] - s[0], s[3] - s[1]), reverse=True)
 
     merged: list[tuple[float, float, float, float]] = []
     used = [False] * len(segments)
@@ -197,15 +245,17 @@ def _merge_collinear(
             continue
         x1i, y1i, x2i, y2i = seg_i
         dx_i, dy_i = x2i - x1i, y2i - y1i
-        angle_i = math.degrees(math.atan2(dy_i, dx_i + 1e-9))
+        angle_i = math.degrees(math.atan2(dy_i, dx_i))
         group = [seg_i]
         for j, seg_j in enumerate(segments):
             if i == j or used[j]:
                 continue
             x1j, y1j, x2j, y2j = seg_j
             dx_j, dy_j = x2j - x1j, y2j - y1j
-            angle_j = math.degrees(math.atan2(dy_j, dx_j + 1e-9))
-            if abs(angle_i - angle_j) > angle_tol:
+            angle_j = math.degrees(math.atan2(dy_j, dx_j))
+            # A line has no direction: 179° and -179° are 2° apart, not 358°
+            diff = abs(angle_i - angle_j) % 180.0
+            if min(diff, 180.0 - diff) > angle_tol:
                 continue
             # Perpendicular distance from segment-j midpoint to segment-i line
             mid_jx, mid_jy = (x1j + x2j) / 2, (y1j + y2j) / 2
@@ -228,6 +278,19 @@ def _merge_collinear(
     return merged
 
 
+def _in_reading_order(
+    segment: tuple[float, float, float, float], orientation: str,
+) -> tuple[float, float, float, float]:
+    """Left to right, or top to bottom.
+
+    LSD's direction depends on which side is brighter, and the direction decides
+    what ``crossing.crossing_direction`` pos_to_neg means.
+    """
+    x1, y1, x2, y2 = segment
+    backwards = y1 > y2 if orientation == "vertical" else x1 > x2
+    return (x2, y2, x1, y1) if backwards else segment
+
+
 # ── Public API ──────────────────────────────────────────────────────
 
 def detect_finish_line(
@@ -237,7 +300,7 @@ def detect_finish_line(
     orientation: Literal["horizontal", "vertical"] = "horizontal",
     angle_thresh_deg: float = 25.0,
     min_length_frac: float = 0.10,
-    expected_y_frac: tuple[float, float] = (0.2, 0.9),
+    expected_y_frac: tuple[float, float] | None = None,
     merge_collinear: bool = True,
 ) -> tuple[list[float], list[float]] | None:
     """Detect the most likely finish-line segment in *frame*.
@@ -246,26 +309,28 @@ def detect_finish_line(
     ----------
     frame           BGR numpy array.
     roi_xywh        Crop region *(x, y, w, h)* in frame pixels.
-                    When ``None`` the full width × bottom 80 % of the frame
-                    is used as the default ROI.
+                    When ``None``: full width × bottom 80 % of the frame for a
+                    horizontal line, the full frame for a vertical one.
     orientation     ``'horizontal'`` (finish bar across frame) or
                     ``'vertical'`` (side-on finish line running top→bottom).
     angle_thresh_deg  Maximum deviation from the target axis (degrees).
     min_length_frac   Minimum segment length as fraction of crop width
                     (applied **after** collinear merging).
-    expected_y_frac   (lo, hi) vertical band within the crop (0–1).
+    expected_y_frac   (lo, hi) band within the crop (0–1): down the crop for a
+                    horizontal line, across it for a vertical one.  ``None`` picks
+                    a default for the orientation.
     merge_collinear   Whether to merge near-collinear segments before scoring.
 
     Algorithm
     ---------
-    1. ROI crop (default: full width, bottom 80 %).
+    1. ROI crop.
     2. CLAHE contrast enhancement + Gaussian blur.
     3. LSD (or Canny+HoughLinesP fallback) to collect raw segments.
-    4. Pre-filter by angle and y-band only (NO length filter yet).
+    4. Pre-filter by angle and band only (NO length filter yet).
     5. Merge collinear fragments into longer segments.
     6. Apply length filter and score; return best candidate.
-    7. If segment approach produces no candidates, fall back to a
-       horizontal edge-density scan to locate the finish line row.
+    7. If segment approach produces no candidates, fall back to an
+       edge-density scan to locate the finish line row (or column).
 
     Returns
     -------
@@ -273,13 +338,14 @@ def detect_finish_line(
     """
     h, w = frame.shape[:2]
 
-    # Default ROI: full width, bottom 80 % (finish lines are rarely at the top)
+    if expected_y_frac is None:
+        expected_y_frac = _DEFAULT_BAND[orientation]
+
     if roi_xywh is None:
-        rx = 0
-        ry = int(h * 0.20)
-        rw = w
-        rh = h - ry
-        roi_xywh = (rx, ry, rw, rh)
+        # A finish line across the frame is rarely at the top; one running down
+        # the frame needs its full height
+        top = 0 if orientation == "vertical" else int(h * 0.20)
+        roi_xywh = (0, top, w, h - top)
 
     rx, ry, rw, rh = [int(v) for v in roi_xywh]
     rx = max(0, min(rx, w - 1))
@@ -307,19 +373,16 @@ def detect_finish_line(
     candidates: list[tuple[float, tuple[float, float, float, float]]] = []
 
     if lines is not None and len(lines) > 0:
-        # Phase 1: pre-filter by angle + y-band only (no length filter yet)
+        # Phase 1: pre-filter by angle + band only (no length filter yet)
         # This lets short collinear fragments survive into the merge step.
         pre_merge: list[tuple[float, float, float, float]] = []
-        for line in lines:
-            seg = line[0]
-            x1, y1, x2, y2 = float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3])
+        # OpenCV 4 returns N×1×4, OpenCV 5 N×4
+        for x1, y1, x2, y2 in np.asarray(lines, dtype=float).reshape(-1, 4).tolist():
             dx, dy = x2 - x1, y2 - y1
             if _angle_from_axis(dx, dy, orientation) > angle_thresh_deg:
                 continue
-            mid_y = (y1 + y2) / 2.0
-            yf = mid_y / (rh or 1)
-            y_lo, y_hi = expected_y_frac
-            if not (y_lo <= yf <= y_hi):
+            pos = _band_position(x1, y1, x2, y2, rw, rh, orientation)
+            if not (expected_y_frac[0] <= pos <= expected_y_frac[1]):
                 continue
             pre_merge.append((x1, y1, x2, y2))
 
@@ -338,7 +401,7 @@ def detect_finish_line(
 
     if candidates:
         candidates.sort(key=lambda c: c[0], reverse=True)
-        bx1, by1, bx2, by2 = candidates[0][1]
+        bx1, by1, bx2, by2 = _in_reading_order(candidates[0][1], orientation)
         fx1, fy1 = bx1 + ox, by1 + oy
         fx2, fy2 = bx2 + ox, by2 + oy
         logger.info(
@@ -347,7 +410,7 @@ def detect_finish_line(
         )
         return ([fx1, fy1], [fx2, fy2])
 
-    # Fallback: horizontal edge-density scan — robust for chalk lines on dirt
+    # Fallback: edge-density scan — robust for chalk lines on dirt
     logger.debug("Segment approach found no candidates; trying edge-density fallback")
     density_seg = _edge_density_line(gray, expected_y_frac, orientation)
     if density_seg is not None:
@@ -373,14 +436,15 @@ def auto_calibrate_from_video(
     roi_xywh: tuple[int, int, int, int] | None = None,
     orientation: Literal["horizontal", "vertical"] = "horizontal",
     angle_thresh_deg: float = 25.0,
-    expected_y_frac: tuple[float, float] = (0.2, 0.9),
+    expected_y_frac: tuple[float, float] | None = None,
+    t_ms: float | None = None,
 ) -> dict | None:
     """Extract one frame from *video_path* and run finish-line detection.
 
     Returns a partial calibration dict ``{"finish_line": [...], "frame_size": [w, h]}``
     or ``None`` when detection fails.
     """
-    frame = extract_frame(video_path, frame_no)
+    frame = extract_frame(video_path, frame_no, t_ms)
     if frame is None:
         return None
 
