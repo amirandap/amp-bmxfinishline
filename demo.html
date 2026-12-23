@@ -395,6 +395,7 @@
   </div>
 </main>
 
+<p id="model-notice" role="status" hidden style="margin:0;padding:8px 16px;font-size:.8rem;background:var(--surface2);color:var(--accent);border-top:1px solid var(--accent2)"></p>
 <div id="status-bar">
   <span><span class="dot" id="run-dot"></span><span id="status-text">idle</span></span>
   <span>Frames: <strong id="frame-count">0</strong></span>
@@ -440,6 +441,7 @@ const state = {
   // ── YOLOv8n / bike filter ──────────────────────────────────
   ortSession: null,        // onnxruntime-web InferenceSession
   modelReady: false,
+  modelFailed: false,      // no yolov8n.onnx: motion-only detection
   bikeFilter: true,        // only fire if a bike/person is on the line
   lastDetections: [],      // most recent YOLOv8 predictions
   detLoopId: null,         // setInterval handle for background inference
@@ -484,28 +486,55 @@ const ocrStatus    = document.getElementById('ocr-status');
 })();
 
 // ── YOLOv8n ONNX model loading ────────────────────────────────────
-// ~6 MB download. Swap this for a local path ('yolov8n.onnx') if you
-// want to avoid the external fetch.
+// ~12 MB, not part of the repo. Create it next to this file with:
+//   pip install ultralytics && yolo export model=yolov8n.pt format=onnx
+// and open the page over http (e.g. `python -m http.server`): browsers don't let a
+// page opened as file:// load the model.
 const YOLO_MODEL_URL = 'yolov8n.onnx';  // served from the same directory as this file
+
+// Without the model the bike filter can't work. Say so, and make clear that any
+// motion on the line now counts, instead of showing "loading" for ever.
+function modelUnavailable(err) {
+  console.warn('YOLOv8n not loaded, falling back to motion only:', err);
+  state.modelFailed = true;
+  state.bikeFilter = false;
+  const btn = document.getElementById('btn-bike-filter');
+  btn.classList.remove('active');
+  btn.disabled = true;
+  btn.title = 'Needs yolov8n.onnx next to this page';
+  const el = document.getElementById('model-status');
+  el.className = 'error';
+  el.textContent = 'no model: any motion on the line counts';
+  const why = typeof ort === 'undefined'
+    ? 'ONNX Runtime could not be loaded. Check your internet connection and reload.'
+    : (location.protocol === 'file:'
+        ? 'Browsers cannot load the model for a page opened as a file. Run "python -m http.server" in this folder and open http://localhost:8000/demo.html. '
+        : '')
+      + 'The bike filter needs yolov8n.onnx next to demo.html. Create it with: yolo export model=yolov8n.pt format=onnx';
+  const notice = document.getElementById('model-notice');
+  notice.textContent = `Bike filter off. ${why}`;
+  notice.hidden = false;
+}
 
 (async () => {
   const el = document.getElementById('model-status');
-  // Point ORT to the CDN-hosted WASM binaries so they don't 404
-  ort.env.wasm.wasmPaths =
-    'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
   try {
+    // Point ORT to the CDN-hosted WASM binaries so they don't 404.
+    // Inside the try: `ort` is undefined when the CDN script was blocked.
+    ort.env.wasm.wasmPaths =
+      'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
     el.textContent = 'model: downloading…';
     state.ortSession = await ort.InferenceSession.create(YOLO_MODEL_URL, {
-      executionProviders: ['webgl', 'wasm'],
+      // Not 'webgl': it can't run the operators in a current YOLOv8 export, and
+      // ONNX Runtime doesn't fall back to the next provider when that happens.
+      executionProviders: ['wasm'],
     });
     state.modelReady = true;
     el.textContent = 'model: YOLOv8n ✓';
     el.className = 'ready';
     setTimeout(() => { el.textContent = ''; }, 3000);
   } catch (e) {
-    el.textContent = 'model: failed';
-    el.className = 'error';
-    console.error('YOLOv8n load error:', e);
+    modelUnavailable(e);
   }
 })();
 
@@ -855,8 +884,10 @@ document.getElementById('btn-start').addEventListener('click', () => {
   video.play();
   // Background inference loop — YOLO + live OCR, ~2fps.
   state.lastDetections = [];
+  let busy = false;   // a slow machine needs over 500 ms per pass: skip, don't pile up
   state.detLoopId = setInterval(async () => {
-    if (!state.isRunning) return;
+    if (!state.isRunning || busy) return;
+    busy = true;
     // ── YOLO ────────────────────────────────────────────────────
     if (state.ortSession && state.modelReady) {
       try { state.lastDetections = await runYolo(); }
@@ -871,9 +902,12 @@ document.getElementById('btn-start').addEventListener('click', () => {
           el.textContent = `👁 ${bib}`;
           clearTimeout(el._hideTimer);
           el._hideTimer = setTimeout(() => { el.textContent = ''; }, 1800);
+          state.liveBib = bib;
+          state.liveBibTs = performance.now();
         }
       } catch (_) {}
     }
+    busy = false;
   }, 500);
   scheduleFrame();
 });
@@ -891,7 +925,7 @@ function stopProcessing() {
   if (state.detLoopId) { clearInterval(state.detLoopId); state.detLoopId = null; }
   state.lastDetections = [];
   state.frameBuffer   = [];
-  state.burstSession  = null;
+  finishBurst();   // the last rider often crosses right before the video ends
   document.getElementById('btn-start').disabled = false;
   document.getElementById('btn-stop').disabled = true;
   setStatus('stopped');
@@ -931,9 +965,7 @@ function onVideoFrame() {
     if (state.burstSession) {
       state.burstSession.frames.push(crop);
       if (performance.now() >= state.burstSession.endsAt) {
-        const burst = state.burstSession;
-        state.burstSession = null;
-        processBurst(burst);   // async, no await — updates log entry when done
+        finishBurst();
       }
     }
   }
@@ -1027,9 +1059,13 @@ function bikeOnLine(line, detections) {
 function checkCrossing() {
   const line = state.finishLine;
   const band = sampleBand(line);
+  const prevBand = state.prevBand;
+  // Always compare with the previous frame. Keeping an older one after a rejected
+  // motion made every later frame look like motion once the light had changed.
+  state.prevBand = band;
 
-  if (state.prevBand !== null) {
-    const score = peakDiff(band, state.prevBand);
+  if (prevBand !== null) {
+    const score = peakDiff(band, prevBand);
     const now   = performance.now();
 
     // Live motion meter
@@ -1053,8 +1089,6 @@ function checkCrossing() {
       startBurst(line);    // capture burst, score sharpness, pick best OCR
     }
   }
-
-  state.prevBand = band;
 }
 
 // ── Live OCR: runs in the background loop, shows instantaneous bib reads ────
@@ -1141,8 +1175,16 @@ function frameSharpness(srcCanvas) {
   return sum2 / n - mean * mean;   // variance of Laplacian
 }
 
+// Hand the open burst over to OCR, however many frames it has so far.
+function finishBurst() {
+  const burst = state.burstSession;
+  state.burstSession = null;
+  if (burst) processBurst(burst);   // async, no await — updates log entry when done
+}
+
 // Start a burst for one detected crossing.
 function startBurst(line) {
+  finishBurst();   // a cooldown shorter than the burst can overlap the previous one
   const rank = state.detectCount;
   const ts   = formatTimestamp(video.currentTime);
   // Seed with pre-crossing frames already in the rolling buffer
@@ -1197,7 +1239,15 @@ async function processBurst(burst) {
   // Run OCR on the top 3 sharpest frames concurrently
   ocrStatus.textContent = 'OCR: best frame…';
   const top3 = sorted.slice(0, 3);
-  const results = await Promise.all(top3.map(f => ocrFrame(f)));
+  let results;
+  try {
+    results = await Promise.all(top3.map(f => ocrFrame(f)));
+  } catch (e) {
+    console.warn('[OCR] burst failed:', e);
+    updateLogEntry(entryId, null, 0);
+    ocrStatus.textContent = 'OCR error';
+    return;
+  }
 
   // Pick the result that contains the most plausible bib number
   const best = results.reduce((a, b) => scoreOcrResult(b) > scoreOcrResult(a) ? b : a, results[0]);
@@ -1305,13 +1355,15 @@ function addLogEntry(rank, timestamp, thumbDataUrl, bib, conf, pending) {
 
   const info = document.createElement('div');
   info.className = 'log-info';
+  // rank and bib can come from a backend: set them as text, never as HTML
   info.innerHTML = `
-    <div class="log-rank">#${rank} &nbsp; ${timestamp}</div>
-    <div class="log-bib ${pending ? 'processing' : bib ? '' : 'unknown'}" data-bib>
-      ${pending ? 'Selecting best frame…' : (bib ?? '???')}
-    </div>
-    <div class="log-conf" data-conf>${pending ? '' : `conf: ${conf}%`}</div>
+    <div class="log-rank"></div>
+    <div class="log-bib ${pending ? 'processing' : bib ? '' : 'unknown'}" data-bib></div>
+    <div class="log-conf" data-conf></div>
   `;
+  info.querySelector('.log-rank').textContent = `#${rank} \u00a0 ${timestamp}`;
+  info.querySelector('[data-bib]').textContent = pending ? 'Selecting best frame…' : (bib ?? '???');
+  info.querySelector('[data-conf]').textContent = pending ? '' : `conf: ${conf}%`;
 
   entry.appendChild(img);
   entry.appendChild(info);
@@ -1354,7 +1406,7 @@ document.getElementById('btn-clear-log').addEventListener('click', () => {
   state.entries = [];
   state.detectCount = 0;
   detectCount.textContent = 0;
-  entryIdCounter = 0;
+  // entryIdCounter keeps counting: a burst still being read would write into a new entry
 });
 
 // ── Drawing helpers ───────────────────────────────────────────────
@@ -1449,7 +1501,7 @@ function drawOverlay() {
   }
 
   // ── Model-status badge (shown while YOLO is loading) ─────────
-  if (state.bikeFilter && !state.modelReady) {
+  if (state.bikeFilter && !state.modelReady && !state.modelFailed) {
     ctx.save();
     ctx.font        = 'bold 11px ' + getComputedStyle(document.body).fontFamily;
     const msg       = '⏳ Loading YOLOv8…';
@@ -1519,13 +1571,15 @@ function setStatus(s) {
 }
 
 function formatTimestamp(seconds) {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = seconds % 60;
-  const ms = Math.round((s % 1) * 1000);
+  // Round once, up front: rounding only the milliseconds could give "00:01.1000"
+  const total = Math.round(seconds * 1000);
+  const h = Math.floor(total / 3600000);
+  const m = Math.floor(total / 60000) % 60;
+  const s = Math.floor(total / 1000) % 60;
+  const ms = total % 1000;
   return (h > 0 ? String(h).padStart(2,'0') + ':' : '')
        + String(m).padStart(2,'0') + ':'
-       + String(Math.floor(s)).padStart(2,'0') + '.'
+       + String(s).padStart(2,'0') + '.'
        + String(ms).padStart(3,'0');
 }
 
@@ -1571,78 +1625,91 @@ new ResizeObserver(() => {
 // ── Backend WebSocket connection ──────────────────────────────────
 // Connects to the backend's live log stream and surfaces arrivals
 // directly in the demo log panel (same entries as local browser detections).
-let _ws = null;
-let _wsReconnectTimer = null;
+let _ws = null;                // the current socket, or null
+let _wsReconnectTimer = null;  // set while waiting to reconnect
+const _wsSeen = new Map();     // arrival id → log entry id, so a repeat updates its entry
 
 function wsSetStatus(msg, color) {
   const el = document.getElementById('ws-status');
   if (el) { el.textContent = msg; el.style.color = color || 'var(--muted)'; }
+  document.getElementById('btn-ws-connect').textContent =
+    (_ws || _wsReconnectTimer) ? '🔌 Disconnect' : '🔌 Connect';
+}
+
+// Drop the current socket. Clearing _ws first is what silences it: every handler
+// ignores events from a socket that is no longer the current one.
+function wsDrop() {
+  const old = _ws;
+  _ws = null;
+  clearTimeout(_wsReconnectTimer);
+  _wsReconnectTimer = null;
+  if (old) old.close();
 }
 
 function wsConnect() {
   const urlInput = document.getElementById('ws-url');
   const url = urlInput ? urlInput.value.trim() : '';
+  wsDrop();
   if (!url) { wsSetStatus('enter URL first', 'var(--accent2)'); return; }
 
-  if (_ws) { _ws.close(); _ws = null; }
-  clearTimeout(_wsReconnectTimer);
-
-  wsSetStatus('connecting…', 'var(--accent)');
+  let ws;
   try {
-    _ws = new WebSocket(url);
+    ws = new WebSocket(url);
   } catch (e) {
     wsSetStatus('invalid URL', 'var(--accent2)');
     return;
   }
+  _ws = ws;
+  wsSetStatus('connecting…', 'var(--accent)');
 
-  _ws.onopen = () => {
+  let pingInterval = null;
+  ws.onopen = () => {
+    if (ws !== _ws) return;
     wsSetStatus('● connected', 'var(--green)');
     // Send a ping every 25s to keep the connection alive
-    _ws._pingInterval = setInterval(() => {
-      if (_ws && _ws.readyState === WebSocket.OPEN) _ws.send('ping');
+    pingInterval = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) ws.send('ping');
     }, 25000);
   };
 
-  _ws.onclose = () => {
-    wsSetStatus('disconnected', 'var(--muted)');
-    clearInterval(_ws && _ws._pingInterval);
+  ws.onclose = e => {
+    clearInterval(pingInterval);
+    if (ws !== _ws) return;      // disconnected by the user, or replaced by a newer socket
     _ws = null;
-    // Auto-reconnect after 5 s if the user hadn't manually disconnected
-    _wsReconnectTimer = setTimeout(() => {
-      if (document.getElementById('ws-status').textContent === 'disconnected')
-        wsConnect();
-    }, 5000);
+    if (e.code === 4404) { wsSetStatus('race not found', 'var(--accent2)'); return; }
+    _wsReconnectTimer = setTimeout(wsConnect, 5000);
+    wsSetStatus('connection lost, retrying in 5 s', 'var(--accent2)');
   };
 
-  _ws.onerror = () => wsSetStatus('error', 'var(--accent2)');
-
-  _ws.onmessage = e => {
+  ws.onmessage = e => {
+    if (ws !== _ws) return;
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
 
     if (msg.type === 'arrival') {
-      // Add a log entry from the backend arrival event
-      const rank = msg.position || (state.entries.length + 1);
-      const ts   = msg.timestamp_ms != null
-        ? formatTimestamp(msg.timestamp_ms / 1000) : '--:--';
-      const bib  = msg.bib || null;
-      const conf = msg.confidence != null ? Math.round(msg.confidence * 100) : 0;
+      // Newer backends nest the row under "arrival"; older ones only send flat keys
+      const a = { ...msg, ...(msg.arrival || {}) };
+      const bib  = a.bib || null;
+      const conf = a.confidence != null ? Math.round(a.confidence * 100) : 0;
+      if (a.id && _wsSeen.has(a.id)) { updateLogEntry(_wsSeen.get(a.id), bib, conf); return; }
+      const rank = a.effective_position || a.position || (state.entries.length + 1);
+      const ts   = a.timestamp_ms != null
+        ? formatTimestamp(a.timestamp_ms / 1000) : '--:--';
       const id = addLogEntry(rank, ts, null, bib, conf, false);
-      // If backend has an image URL, load it
-      if (msg.id) {
-        // Derive image URL from same origin as the WS URL
-        try {
-          const wsUrl = new URL(document.getElementById('ws-url').value.trim());
-          const httpProto = wsUrl.protocol === 'wss:' ? 'https:' : 'http:';
-          const imgUrl = `${httpProto}//${wsUrl.host}/races/${_wsRaceId(wsUrl)}/arrivals/${msg.id}/image`;
-          const img = new Image();
-          img.onload = () => updateLogThumb(id, imgUrl);
-          img.src = imgUrl;
-        } catch {}
+      if (a.id) {
+        _wsSeen.set(a.id, id);
+        // The image lives on the same host as the socket this message came from
+        const wsUrl = new URL(url);
+        const httpProto = wsUrl.protocol === 'wss:' ? 'https:' : 'http:';
+        const imgUrl = `${httpProto}//${wsUrl.host}/races/${_wsRaceId(wsUrl)}/arrivals/${encodeURIComponent(a.id)}/image`;
+        const img = new Image();
+        img.onload = () => updateLogThumb(id, imgUrl);
+        img.src = imgUrl;
       }
       triggerFlash();
     } else if (msg.type === 'status') {
-      if (msg.state === 'error') wsSetStatus('pipeline error', 'var(--accent2)');
+      if (msg.state === 'error') wsSetStatus('pipeline error: ' + (msg.error || ''), 'var(--accent2)');
+      else wsSetStatus('● connected' + (msg.state && msg.state !== 'idle' ? ` (${msg.state})` : ''), 'var(--green)');
     } else if (msg.type === 'error') {
       wsSetStatus('error: ' + (msg.message || ''), 'var(--accent2)');
     }
@@ -1656,9 +1723,8 @@ function _wsRaceId(wsUrl) {
 }
 
 document.getElementById('btn-ws-connect').addEventListener('click', () => {
-  if (_ws && _ws.readyState === WebSocket.OPEN) {
-    clearTimeout(_wsReconnectTimer);
-    _ws.close();
+  if (_ws || _wsReconnectTimer) {
+    wsDrop();
     wsSetStatus('disconnected', 'var(--muted)');
   } else {
     wsConnect();

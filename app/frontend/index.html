@@ -1,173 +1,307 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Finishline Dashboard</title>
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='28' font-size='28'>🏁</text></svg>">
-    <link rel="stylesheet" href="/src/style.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Finishline</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 4'><path fill='%23fff' d='M0 0h4v4H0z'/><path fill='%23111' d='M0 0h1v1H0zM2 0h1v1H2zM1 1h1v1H1zM3 1h1v1H3zM0 2h1v1H0zM2 2h1v1H2zM1 3h1v1H1zM3 3h1v1H3z'/></svg>">
+  <link rel="stylesheet" href="/src/style.css">
 </head>
 <body>
-<header>
-    <h1>&#127937; Grassroot Finishline</h1>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <button type="button" class="ghost back" id="show-races" hidden>Races</button>
+  <p class="brand">Finishline</p>
+  <p class="connection" id="connection" role="status" hidden></p>
 </header>
 
-<main>
-    <!-- Left panel: race list -->
-    <section id="race-panel">
-        <h2>Races</h2>
-        <div class="row">
-            <input type="text" id="new-race-name" placeholder="New race name" maxlength="256">
-            <button id="create-race">+ Create</button>
-        </div>
-        <ul id="race-list"></ul>
-    </section>
-
-    <!-- Right panel: race detail -->
-    <section id="detail-panel" style="display:none;">
-        <div class="panel-header">
-            <h2 id="detail-race-name"></h2>
-            <button id="delete-race" class="btn-danger">Delete Race</button>
-        </div>
-
-        <!-- Calibration -->
-        <details id="calibration-section">
-            <summary>Calibration</summary>
-
-            <!-- Drawing toolbar -->
-            <div class="row calib-toolbar">
-                <button id="calib-btn-line" class="calib-tool-btn" title="Drag to draw the finish line">&#9998; Finish Line</button>
-                <button id="calib-btn-roi"  class="calib-tool-btn" title="Click to add vertices, double-click to close">&#9651; ROI Polygon</button>
-                <button id="calib-btn-reading" class="calib-tool-btn" title="Optional bib reading zone">&#9633; Reading Zone</button>
-                <button id="calib-btn-clear" class="btn-danger btn-sm">&#128465; Clear All</button>
-                <button id="calib-btn-autodetect" title="Auto-detect finish line from first video frame">&#9889; Auto-Detect</button>
-                <span class="muted-label" id="calib-hint">Choose a tool and draw on the frame</span>
-            </div>
-
-            <!-- Canvas frame: test video first-frame -->
-            <div id="calib-canvas-wrap">
-                <canvas id="calib-canvas"></canvas>
-                <div id="calib-placeholder">&#128247; Loading frame&hellip;</div>
-            </div>
-
-            <!-- Raw JSON (collapsible for power users) -->
-            <details id="calib-json-details" style="margin-top:10px;">
-                <summary style="font-size:0.85rem;color:#666;">Raw JSON</summary>
-                <div class="calib-legend">
-                    <div class="calib-legend-item"><span class="calib-dot" style="background:#f0c04a"></span><div><strong>finish_line</strong> &mdash; two points [[x1,y1],[x2,y2]] across the frame.</div></div>
-                    <div class="calib-legend-item"><span class="calib-dot" style="background:#2ecc71"></span><div><strong>roi_polygon</strong> &mdash; polygon (&ge;3 pts) around the track corridor. Defaults to full frame.</div></div>
-                    <div class="calib-legend-item"><span class="calib-dot" style="background:#3498db"></span><div><strong>reading_zone</strong> &mdash; optional polygon where bib numbers appear. Leave <code>null</code> to use the whole crop.</div></div>
-                </div>
-                <textarea id="calibration-json" cols="60" rows="7" spellcheck="false"></textarea>
-            </details>
-
-            <div class="row" style="margin-top:10px;">
-                <select id="calib-resolution">
-                    <option value="640x480">640 &times; 480</option>
-                    <option value="1280x720" selected>1280 &times; 720 (HD)</option>
-                    <option value="1920x1080">1920 &times; 1080 (Full HD)</option>
-                    <option value="3840x2160">3840 &times; 2160 (4K)</option>
-                </select>
-                <button id="load-calib-defaults">&#8635; Load Defaults</button>
-                <button id="calib-from-json">&#8593; Load JSON</button>
-                <button id="save-calibration">&#10003; Save Calibration</button>
-            </div>
-        </details>
-
-        <!-- Processing -->
-        <details id="process-section" open>
-            <summary>Processing</summary>
-
-            <!-- File upload row (shown only when input type = file) -->
-            <div class="row" id="upload-row">
-                <label class="file-btn" for="video-file-input">&#128194; Choose Video</label>
-                <input type="file" id="video-file-input" accept="video/*">
-                <span id="upload-filename" class="muted-label">No file chosen</span>
-                <button id="upload-btn" style="display:none;">&#8679; Upload to Server</button>
-                <span id="upload-progress" class="muted-label" style="display:none;"></span>
-            </div>
-
-            <div class="row">
-                <select id="input-type">
-                    <option value="file">File (MP4)</option>
-                    <option value="rtmp">RTMP Stream</option>
-                </select>
-                <input type="text" id="input-path" placeholder="Path or RTMP URL" style="flex:1">
-                <button id="start-process">&#9654; Start</button>
-                <button id="stop-process">&#9632; Stop</button>
-            </div>
-            <p id="process-status-line">
-                Status: <strong id="process-status">idle</strong>
-                &nbsp;|&nbsp; Frames: <span id="frames-processed">0</span>
-                &nbsp;|&nbsp; Arrivals: <span id="arrivals-detected">0</span>
-            </p>
-            <p id="camera-warn" class="warn" style="display:none;">
-                &#9888; Camera movement detected &mdash; recalibrate if needed.
-            </p>
-        </details>
-
-        <!-- Live preview: first-frame canvas render of the selected / uploaded video -->
-        <div id="preview-panel" style="display:none;">
-            <canvas id="preview-canvas"></canvas>
-            <p class="muted-label" id="preview-label"></p>
-        </div>
-
-        <!-- Arrivals -->
-        <section id="arrivals-section">
-            <div class="row">
-                <h3>Arrivals</h3>
-                <button id="refresh-arrivals">&#8635; Refresh</button>
-            </div>
-            <table id="arrivals-table">
-                <thead>
-                    <tr>
-                        <th>Pos</th>
-                        <th>Bib</th>
-                        <th>Time (ms)</th>
-                        <th>Conf</th>
-                        <th>Status</th>
-                        <th>Image</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody></tbody>
-            </table>
-        </section>
-
-        <!-- Crossing thumbnail logger — backend-driven crossing frame strip -->
-        <section id="thumb-logger">
-            <div class="row">
-                <h3>Crossing Log</h3>
-                <span class="muted-label" id="thumb-count"></span>
-            </div>
-            <div id="thumb-log-list">
-                <p class="muted-label" id="thumb-empty-msg">No crossings yet — start processing to populate this log.</p>
-            </div>
-        </section>
-    </section>
-</main>
-
-<!-- Hidden video element – used to render first frame onto preview canvas -->
-<video id="hidden-video" style="display:none" preload="auto" muted></video>
-
-<!-- Lightbox – full-size crossing frame viewer -->
-<dialog id="lightbox">
-    <button id="lightbox-close" title="Close (Esc)">&#10005;</button>
-    <img id="lightbox-img" src="" alt="Crossing frame">
-</dialog>
-
-<!-- Bib edit modal -->
-<dialog id="bib-modal">
-    <form method="dialog">
-        <h3>Edit Bib</h3>
-        <input type="text" id="bib-input" maxlength="8" placeholder="Bib number">
-        <div class="row">
-            <button id="bib-save" type="button">Save</button>
-            <button value="cancel">Cancel</button>
-        </div>
+<div class="shell" id="shell" data-view="races">
+  <nav class="rail" aria-labelledby="rail-title">
+    <h2 id="rail-title">Races</h2>
+    <form id="create-form" class="create-form">
+      <label for="new-race-name">New race</label>
+      <div class="joined">
+        <input type="text" id="new-race-name" placeholder="e.g. Boys 12, final" maxlength="256" required autocomplete="off">
+        <button type="submit" class="primary">Create</button>
+      </div>
     </form>
+    <ul id="race-list" class="race-list"></ul>
+  </nav>
+
+  <main id="main" tabindex="-1">
+    <section id="welcome" class="welcome">
+      <h1>From finish-line video to results</h1>
+      <ol class="how">
+        <li><strong>Create</strong> a race, one per heat or final.</li>
+        <li><strong>Upload</strong> the finish-line video, or connect a live stream.</li>
+        <li><strong>Calibrate</strong> by drawing the finish line on a frame.</li>
+        <li><strong>Process</strong> the video to find every crossing.</li>
+        <li><strong>Review</strong> the plates that couldn’t be read, and close finishes.</li>
+        <li><strong>Export</strong> the results.</li>
+      </ol>
+      <button type="button" class="primary large" id="welcome-create">Create a race</button>
+    </section>
+
+    <article id="race" hidden>
+      <header class="race-header">
+        <form id="rename-form" class="joined" hidden>
+          <input type="text" id="rename-input" aria-label="Race name" maxlength="256" required autocomplete="off">
+          <button type="submit" class="primary">Save</button>
+          <button type="button" id="rename-cancel">Cancel</button>
+        </form>
+        <h1 id="race-name" tabindex="-1"></h1>
+        <div class="race-actions">
+          <button type="button" class="ghost" id="rename">Rename</button>
+          <button type="button" class="ghost danger-text" id="delete-race">Delete</button>
+        </div>
+      </header>
+
+      <nav class="steps" aria-label="Race steps">
+        <ol id="steps"></ol>
+      </nav>
+
+      <!-- Video -->
+      <section class="panel" data-step="upload" aria-labelledby="h-upload" hidden>
+        <h2 id="h-upload">Finish-line video</h2>
+        <fieldset class="segmented" id="source-kind">
+          <legend class="visually-hidden">Where the video comes from</legend>
+          <label><input type="radio" name="source" value="file" checked><span>Video file</span></label>
+          <label><input type="radio" name="source" value="rtmp"><span>Live stream</span></label>
+        </fieldset>
+
+        <div id="source-file">
+          <p id="video-current" class="current-file" hidden></p>
+          <div class="dropzone" id="dropzone">
+            <p>Drop a video here, or</p>
+            <label class="button primary" for="video-input" id="video-label">Choose a video</label>
+            <input type="file" id="video-input" class="visually-hidden" accept="video/*,.mp4,.mov,.m4v,.avi,.mkv,.webm">
+            <p class="hint">MP4, MOV, M4V, AVI, MKV or WebM. Videos straight from an iPhone work.</p>
+          </div>
+          <div id="upload-progress" class="progress-block" hidden>
+            <p><span id="upload-name"></span> <span id="upload-amount" class="num"></span></p>
+            <progress id="upload-bar" max="1" value="0" aria-labelledby="upload-name"></progress>
+            <button type="button" id="upload-cancel">Cancel upload</button>
+          </div>
+          <details>
+            <summary>Use a file that is already on the server</summary>
+            <form id="path-form" class="field">
+              <label for="server-path">Path on the server</label>
+              <div class="joined">
+                <input type="text" id="server-path" placeholder="/videos/final.mp4" required autocomplete="off" spellcheck="false">
+                <button type="submit">Use this file</button>
+              </div>
+            </form>
+          </details>
+        </div>
+
+        <form id="source-stream" class="stream-form" hidden>
+          <div class="field wide">
+            <label for="stream-url">Stream address</label>
+            <input type="text" id="stream-url" placeholder="rtmp://192.168.1.20/live/finish" required autocomplete="off" spellcheck="false" inputmode="url">
+            <p class="hint">rtmp, rtmps, rtsp, srt, http or https.</p>
+          </div>
+          <div class="field"><label for="stream-width">Width</label><input type="number" id="stream-width" min="160" max="7680" value="1920" required></div>
+          <div class="field"><label for="stream-height">Height</label><input type="number" id="stream-height" min="90" max="4320" value="1080" required></div>
+          <div class="field"><label for="stream-fps">Frames per second</label><input type="number" id="stream-fps" min="1" max="240" step="any" value="30" required></div>
+          <button type="submit" class="primary">Use this stream</button>
+        </form>
+      </section>
+
+      <!-- Calibrate -->
+      <section class="panel" data-step="calibrate" aria-labelledby="h-calibrate" hidden>
+        <div class="panel-head" id="calib-head">
+          <h2 id="h-calibrate">Finish line</h2>
+          <span class="tag warn" id="calib-unsaved" role="status" hidden>Unsaved changes</span>
+          <div class="panel-actions">
+            <button type="button" id="calib-revert" hidden>Discard changes</button>
+            <button type="button" class="primary" id="calib-save">Save calibration</button>
+            <button type="button" class="primary" id="calib-continue" hidden>Continue to processing</button>
+          </div>
+        </div>
+        <div class="toolbar" id="calib-tools" role="toolbar" aria-label="Drawing tools">
+          <button type="button" data-tool="line" aria-pressed="false"><i class="swatch line"></i>Finish line</button>
+          <button type="button" data-tool="roi" aria-pressed="false"><i class="swatch roi"></i>Track area</button>
+          <button type="button" data-tool="zone" aria-pressed="false"><i class="swatch zone"></i>Plate zone</button>
+          <button type="button" id="calib-undo" disabled>Undo</button>
+          <button type="button" id="calib-finish" class="primary" hidden>Close shape</button>
+        </div>
+        <p class="hint" id="calib-hint" aria-live="polite"></p>
+        <p class="callout warn" id="calib-warning" role="alert" hidden></p>
+        <div class="stage">
+          <canvas id="calib-canvas" tabindex="0" aria-label="Video frame with the finish line. Press period or comma to pick a point, arrow keys to move it."></canvas>
+          <p id="calib-notice" class="stage-notice" role="status"></p>
+        </div>
+        <div class="under-stage">
+          <form id="frame-form" class="joined" aria-label="Frame to calibrate on">
+            <button type="button" data-step="-1000" aria-label="Back one second">−1 s</button>
+            <input type="text" id="frame-time" class="num" aria-label="Time of the frame" value="0:00.000" size="9" inputmode="decimal" autocomplete="off">
+            <button type="submit">Show</button>
+            <button type="button" data-step="1000" aria-label="Forward one second">+1 s</button>
+          </form>
+          <span id="frame-size" class="hint num"></span>
+        </div>
+        <div class="toolbar">
+          <button type="button" id="calib-full">Track area: whole frame</button>
+          <button type="button" id="calib-no-zone" hidden>Remove plate zone</button>
+          <button type="button" id="calib-reset">Start over</button>
+          <span class="joined">
+            <select id="calib-orientation" aria-label="Direction of the line to look for">
+              <option value="vertical">Upright line</option>
+              <option value="horizontal">Level line</option>
+            </select>
+            <button type="button" id="calib-detect">Find it for me</button>
+          </span>
+        </div>
+        <details>
+          <summary>Exact coordinates and still pictures</summary>
+          <div class="field">
+            <label for="calib-json">Coordinates in video pixels</label>
+            <textarea id="calib-json" rows="5" spellcheck="false" autocomplete="off"></textarea>
+            <button type="button" id="calib-json-apply">Apply coordinates</button>
+          </div>
+          <div class="field">
+            <label for="still-input">Draw on a still picture from the same camera instead</label>
+            <input type="file" id="still-input" accept="image/*">
+          </div>
+        </details>
+      </section>
+
+      <!-- Process -->
+      <section class="panel" data-step="process" aria-labelledby="h-process" hidden>
+        <h2 id="h-process">Find the crossings</h2>
+        <dl class="facts">
+          <div><dt>Video</dt><dd id="run-source"></dd></div>
+          <div><dt>Calibration</dt><dd id="run-calibration"></dd></div>
+        </dl>
+        <label class="check" id="reset-row" hidden>
+          <input type="checkbox" id="run-reset" checked>
+          <span>Replace the earlier automatic results <small>Riders you confirmed or added by hand stay, so they will be found a second time.</small></span>
+        </label>
+        <p class="callout warn" id="backend-warning" role="status" hidden></p>
+        <div class="run-actions">
+          <button type="button" class="primary large" id="start">Start processing</button>
+          <button type="button" class="large" id="stop" hidden>Stop</button>
+        </div>
+        <div class="run" id="run" hidden>
+          <p class="run-state"><strong id="run-state" role="status"></strong> <span id="run-eta" class="hint"></span></p>
+          <progress id="run-bar" max="1" aria-label="Processing progress"></progress>
+          <dl class="counters">
+            <div><dt>Crossings</dt><dd id="run-arrivals" class="num">0</dd></div>
+            <div><dt>Frames</dt><dd id="run-frames" class="num">0</dd></div>
+          </dl>
+          <p class="callout warn" id="camera-warning" role="alert" hidden>The camera moved during this run. Check that the finish line is still in place, then process again.</p>
+          <p class="callout error" id="run-error" role="alert" hidden></p>
+          <ol class="latest" id="latest" aria-label="Latest crossings"></ol>
+        </div>
+      </section>
+
+      <!-- Review -->
+      <section class="panel review-panel" data-step="review" aria-labelledby="h-review" hidden>
+        <div class="board">
+          <div class="panel-head">
+            <h2 id="h-review">Finish order</h2>
+            <fieldset class="segmented" id="filter">
+              <legend class="visually-hidden">Which riders to show</legend>
+              <label><input type="radio" name="filter" value="all" checked><span>All <b id="count-all" class="num">0</b></span></label>
+              <label><input type="radio" name="filter" value="review"><span>Needs review <b id="count-review" class="num">0</b></span></label>
+            </fieldset>
+            <button type="button" id="add-rider">Add a rider</button>
+          </div>
+          <div id="duplicates" class="duplicates"></div>
+          <div class="merge-bar" id="merge-bar" hidden>
+            <p id="merge-text" role="status"></p>
+            <button type="button" class="primary" id="merge" disabled>Merge into one</button>
+            <button type="button" id="merge-clear">Clear</button>
+          </div>
+          <div class="board-head" aria-hidden="true" id="board-head">
+            <span></span><span>Pos</span><span>Plate</span><span></span><span>Time</span><span>Gap</span><span>Status</span><span>Move</span>
+          </div>
+          <ol id="board" class="board-rows" aria-label="Finish order"></ol>
+          <div id="board-empty" class="empty" hidden></div>
+          <details id="activity">
+            <summary>Activity log</summary>
+            <ol id="activity-list" class="activity-list"></ol>
+          </details>
+        </div>
+        <div class="inspector-slot">
+          <div id="inspector-empty" class="empty"></div>
+          <dialog id="inspector" class="inspector" aria-labelledby="inspector-title"></dialog>
+        </div>
+      </section>
+
+      <!-- Export -->
+      <section class="panel" data-step="export" aria-labelledby="h-export" hidden>
+        <h2 id="h-export">Results</h2>
+        <ul id="export-checks" class="checks"></ul>
+        <div class="run-actions" id="export-actions">
+          <a class="button primary large" id="export-csv" download>Download CSV</a>
+          <a class="button large" id="export-json" download>Download JSON</a>
+        </div>
+        <p class="hint">CSV opens in Excel, Numbers or Google Sheets.</p>
+        <table class="results" id="results">
+          <thead><tr><th scope="col">Pos</th><th scope="col">Plate</th><th scope="col">Time</th><th scope="col">Gap</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </section>
+    </article>
+  </main>
+</div>
+
+<dialog id="confirm-dialog" class="modal" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-body"></p>
+    <div class="modal-actions">
+      <button value="cancel" autofocus>Cancel</button>
+      <button value="ok"></button>
+    </div>
+  </form>
 </dialog>
 
+<dialog id="add-dialog" class="modal" aria-labelledby="add-title">
+  <form id="add-form">
+    <h2 id="add-title">Add a rider</h2>
+    <p class="hint">For someone who crossed the line but isn’t in the list. The time decides the position.</p>
+    <figure id="add-preview" class="add-preview" hidden>
+      <img id="add-image" alt="Video frame at the chosen time">
+      <figcaption class="joined">
+        <button type="button" data-step="-500" aria-label="Back half a second">−0.5 s</button>
+        <button type="button" data-step="-33" aria-label="Back one frame">−1 frame</button>
+        <button type="button" data-step="33" aria-label="Forward one frame">+1 frame</button>
+        <button type="button" data-step="500" aria-label="Forward half a second">+0.5 s</button>
+      </figcaption>
+    </figure>
+    <div class="field-row">
+      <div class="field"><label for="add-time">Time in the video</label><input type="text" id="add-time" class="num" placeholder="0:12.345" required autocomplete="off" inputmode="decimal"></div>
+      <div class="field"><label for="add-bib">Plate number</label><input type="text" id="add-bib" class="num" maxlength="8" autocomplete="off" inputmode="numeric" placeholder="Optional"></div>
+    </div>
+    <p class="field-error" id="add-error" role="alert" hidden></p>
+    <div class="modal-actions">
+      <button type="button" id="add-cancel">Cancel</button>
+      <button type="submit" class="primary">Add rider</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="merge-dialog" class="modal" aria-labelledby="merge-title">
+  <form method="dialog">
+    <h2 id="merge-title">Same rider twice?</h2>
+    <p class="hint">Choose the row to keep. It takes the better position and the earlier time; the other one is removed.</p>
+    <div id="merge-options" class="merge-options" role="radiogroup" aria-labelledby="merge-title"></div>
+    <div class="field"><label for="merge-bib">Plate number</label><input type="text" id="merge-bib" class="num" maxlength="8" autocomplete="off" inputmode="numeric"></div>
+    <div class="modal-actions">
+      <button value="cancel" formnovalidate>Cancel</button>
+      <button value="ok" class="primary">Merge</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="viewer" class="viewer" aria-label="Full-size frame"></dialog>
+
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+<noscript>Finishline needs JavaScript.</noscript>
 <script type="module" src="/src/main.js"></script>
 </body>
 </html>
