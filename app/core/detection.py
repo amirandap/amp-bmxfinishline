@@ -29,7 +29,8 @@ def _remove_file(path: str) -> None:
 class Detector:
     """YOLO detector + tracker wrapper for one video of *fps* frames per second."""
 
-    def __init__(self, cfg: AppConfig, fps: float = 30.0):
+    def __init__(self, cfg: AppConfig, fps: float = 30.0, live: bool = False):
+        self._imgsz = cfg.yolo.live_imgsz if live else cfg.yolo.imgsz
         self._cfg = cfg
         device = cfg.yolo.device or None
         self._model = YOLO(cfg.yolo.model)
@@ -105,7 +106,7 @@ class Detector:
             # Starting a track takes yolo.confidence, see _build_tracker_yaml.
             conf=min(self._cfg.yolo.confidence, self._cfg.tracker.track_low_thresh),
             iou=self._cfg.yolo.iou,
-            imgsz=self._cfg.yolo.imgsz,
+            imgsz=self._imgsz,
             classes=self._cfg.yolo.classes,
             tracker=self._tracker_cfg,
             verbose=False,

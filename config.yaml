@@ -16,6 +16,10 @@ yolo:
   model: "yolov8n.pt"
   confidence: 0.40              # confidence needed to start tracking an object
   iou: 0.45                     # NMS IoU threshold
+  # Longer side of the picture YOLO sees.  Two riders 0.15-0.2 s apart, side-on, are
+  # one box at 640 and two at 960; a frame takes 1.7 times as long (1280: 3 times).
+  imgsz: 960                    # uploaded videos
+  live_imgsz: 640               # live streams, which have to keep up
   # COCO class IDs: 0=person, 1=bicycle
   # Include bicycle (1) so the bike bbox bottom-center acts as a front-wheel proxy
   classes: [0, 1]
@@ -28,7 +32,7 @@ tracker:
   track_high_thresh: 0.4
   new_track_thresh: 0.4
   track_low_thresh: 0.1         # weak detections only keep an existing track alive
-  track_buffer: 30
+  track_buffer: 30              # how long a hidden rider keeps the track, in frames at 30 fps
   match_thresh: 0.8
 
 crossing:
@@ -67,7 +71,8 @@ ocr:
   engine: "easyocr"            # easyocr | paddleocr | tesseract
   confidence_threshold: 0.55    # below this → NEEDS_REVIEW
   zoom_scale: 2.0               # digital zoom factor for OCR crop
-  max_digits: 3
+  max_digits: 3                 # longer numbers are suggested, never approved
+  max_seconds_per_rider: 15     # then the readings so far decide
   # Additional zoom scales to try for each crop.  Running OCR at multiple
   # resolutions maximises the chance of a correct read on varying video quality.
   # The primary zoom_scale is always included; extra_scales adds more passes.

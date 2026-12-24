@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
+from app.api import ws as ws_module
 from app.api.ws import _ConnectionManager, manager
 from app.core import pipeline
 from app.core.pipeline import PipelineStatus
@@ -82,6 +84,17 @@ def test_unknown_race(client):
         assert e.value.code == 4404
 
 
+def test_deleting_a_race_sends_its_watchers_away(client, race_id):
+    with client.websocket_connect(f"/races/{race_id}/ws/log") as ws:
+        ws.receive_json()
+        assert client.delete(f"/races/{race_id}").status_code == 204
+        ws.send_text("ping")  # an answer in any case, so that a failure doesn't hang
+        with pytest.raises(WebSocketDisconnect) as e:
+            while ws.receive_text() == "pong":
+                ws.send_text("ping")
+        assert e.value.code == 4404
+
+
 def test_open_sockets_do_not_hold_database_connections(client, race_id):
     from app.models import get_engine
     with client.websocket_connect(f"/races/{race_id}/ws/log") as ws:
@@ -92,3 +105,28 @@ def test_open_sockets_do_not_hold_database_connections(client, race_id):
 def test_broadcast_without_loop_or_clients_is_a_no_op():
     m = _ConnectionManager()
     m.broadcast_sync("race", {"type": "status"})
+
+
+def test_client_that_cannot_keep_up_is_disconnected(monkeypatch):
+    # It was only taken off the list: the browser kept an open socket that stayed silent
+    monkeypatch.setattr(ws_module, "_SEND_TIMEOUT_S", 0.05)
+
+    class Stuck:
+        closed_with = None
+
+        async def accept(self):
+            pass
+
+        async def send_json(self, data):
+            await asyncio.sleep(10)
+
+        async def close(self, code):
+            self.closed_with = code
+
+    async def scenario():
+        connections, client = _ConnectionManager(), Stuck()
+        await connections.connect("r", client)
+        await connections.broadcast("r", {"type": "status"})
+        await asyncio.sleep(0.01)
+        return client.closed_with, connections._connections
+    assert asyncio.run(scenario()) == (1013, {})

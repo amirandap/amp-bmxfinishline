@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Coroutine
 from typing import Any
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
@@ -21,6 +22,7 @@ HEARTBEAT_SECONDS = 30.0
 # A client that can't take a message for this long is dropped
 _SEND_TIMEOUT_S = 10.0
 RACE_NOT_FOUND = 4404
+TRY_AGAIN = 1013
 
 
 class _ConnectionManager:
@@ -29,6 +31,7 @@ class _ConnectionManager:
     def __init__(self) -> None:
         self._connections: dict[str, list[WebSocket]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._closing: set[asyncio.Task] = set()
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Set the event loop that serves the connections (called at app startup)."""
@@ -60,8 +63,20 @@ class _ConnectionManager:
                 await asyncio.wait_for(ws.send_json(data), _SEND_TIMEOUT_S)
             except Exception:
                 self.disconnect(race_id, ws)
+                # Otherwise the browser keeps an open socket that stays silent for good.
+                # Not awaited: the closing handshake of a dead connection takes a while.
+                task = asyncio.create_task(self._close(ws))
+                self._closing.add(task)
+                task.add_done_callback(self._closing.discard)
 
         await asyncio.gather(*(send(ws) for ws in list(self._connections.get(race_id, []))))
+
+    @staticmethod
+    async def _close(ws: WebSocket, code: int = TRY_AGAIN) -> None:
+        try:
+            await ws.close(code=code)
+        except Exception:
+            pass  # already gone
 
     def broadcast_sync(self, race_id: str, data: dict[str, Any]) -> None:
         """Thread-safe broadcast: schedule coroutine on the server's event loop.
@@ -72,6 +87,23 @@ class _ConnectionManager:
         if loop is None or loop.is_closed() or race_id not in self._connections:
             return
         coro = self.broadcast(race_id, data)
+        self._schedule(coro, loop)
+
+    def race_deleted(self, race_id: str) -> None:
+        """Thread-safe: send everybody who watches this race away."""
+        loop = self._loop
+        if loop is None or loop.is_closed() or race_id not in self._connections:
+            return
+
+        async def close_all() -> None:
+            await asyncio.gather(*(
+                self._close(ws, RACE_NOT_FOUND) for ws in list(self._connections.get(race_id, []))
+            ))
+
+        self._schedule(close_all(), loop)
+
+    @staticmethod
+    def _schedule(coro: Coroutine, loop: asyncio.AbstractEventLoop) -> None:
         try:
             asyncio.run_coroutine_threadsafe(coro, loop)
         except RuntimeError:  # the loop closed in the meantime
@@ -99,10 +131,12 @@ async def ws_log(race_id: str, websocket: WebSocket, db: Session = Depends(get_d
     -------------
     status    – sent on connect, on every state change and about once a second while running
                 ``{state, frames_processed, total_frames, arrivals_detected, error, camera_moved}``
-    arrival   – a new arrival ``{arrival: {...}, id, bib, confidence, position, timestamp_ms, status}``
+    arrival   – a new arrival, sent again with the same id once its plate has been read
+                ``{arrival: {...}, id, bib, confidence, position, timestamp_ms, status}``
+    arrivals  – the list changed as a whole (a new run replaced the old results); fetch it again
     error     – pipeline error ``{message}``
 
-    The socket is closed with code 4404 when the race doesn't exist.
+    The socket is closed with code 4404 when the race doesn't exist or is deleted.
     """
     exists = await run_in_threadpool(lambda: db.get(Race, race_id) is not None)
     # The dependency lives as long as the socket; don't hold a pooled connection all day

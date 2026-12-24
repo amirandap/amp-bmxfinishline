@@ -7,6 +7,7 @@ import json
 import logging
 import subprocess
 import threading
+import time
 from collections import deque
 from collections.abc import Generator
 from typing import Any
@@ -21,6 +22,12 @@ logger = logging.getLogger(__name__)
 
 # How long ffprobe may take to describe a stream before the configured size is used
 _PROBE_TIMEOUT_S = 20.0
+# Received live frames waiting to be analysed.  Beyond this ffmpeg has to wait too.
+_MAX_BACKLOG_BYTES = 1024 ** 3
+# While the backlog is worked off after Stop: a pause this long means that was all
+_DRAIN_SILENCE_S = 2.0
+# A server hands a new viewer a few seconds of the past.  More than this isn't live.
+_MAX_HEAD_START_S = 15.0
 
 
 class Frame:
@@ -53,8 +60,25 @@ class FrameSource(abc.ABC):
     def release(self) -> None:
         """Clean up resources.  Call it from the thread that reads the frames."""
 
+    def open(self) -> None:  # noqa: B027 – optional hook
+        """Find out size and rate, if that takes a while.  ``frames()`` does it otherwise."""
+
     def interrupt(self) -> None:  # noqa: B027 – optional hook
         """Make a blocked ``frames()`` return soon.  Safe to call from any thread."""
+
+    def finish_received(self) -> None:
+        """Like interrupt(), but ``frames()`` first delivers what has already come in."""
+        self.interrupt()
+
+    @property
+    def lag_s(self) -> float:
+        """How far the frame delivered last is behind the live stream."""
+        return 0.0
+
+    @property
+    def duration_ms(self) -> float | None:
+        """Length the video claims to have, or None when it isn't known."""
+        return None
 
     @property
     @abc.abstractmethod
@@ -78,6 +102,25 @@ class FrameSource(abc.ABC):
         return False
 
 
+def _probe_duration_ms(path: str) -> float | None:
+    """Length of a file's video track.  None without ffprobe, or when only the container
+    has a length: that one also counts a longer sound track."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=duration:stream_tags=DURATION", "-of", "json", path],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=_PROBE_TIMEOUT_S,
+        ).stdout
+        stream = json.loads(out)["streams"][0]
+        text = stream.get("duration") or stream.get("tags", {}).get("DURATION", "")
+        seconds = 0.0
+        for part in text.split(":"):  # "4.004" or, in Matroska, "00:00:04.004"
+            seconds = 60.0 * seconds + float(part)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError):
+        return None
+    return seconds * 1000.0 or None
+
+
 # ── Video file source ──────────────────────────────────────────────
 
 class FileSource(FrameSource):
@@ -93,6 +136,7 @@ class FileSource(FrameSource):
         self._fps = fps if fps > 0 else 30.0  # False for NaN too
         count = self._cap.get(cv2.CAP_PROP_FRAME_COUNT)
         self._total = int(count) if count > 0 else None
+        self._path = path
         logger.info("FileSource opened %s  %dx%d @ %.1f fps", path, self._w, self._h, self._fps)
 
     @property
@@ -110,6 +154,14 @@ class FileSource(FrameSource):
     @property
     def total_frames(self) -> int | None:
         return self._total
+
+    @property
+    def duration_ms(self) -> float | None:
+        # The number of frames is only a guess for some containers and for files with a
+        # variable rate, so ask for the video track's own length first.
+        return _probe_duration_ms(self._path) or (
+            self._total * 1000.0 / self._fps if self._total else None
+        )
 
     def frames(self) -> Generator[Frame, None, None]:
         idx = 0
@@ -160,6 +212,18 @@ class RtmpSource(FrameSource):
         self._interrupted = False
         self._proc: subprocess.Popen | None = None
         self._drain: threading.Thread | None = None
+        self._reader: threading.Thread | None = None
+
+        # Everything below is shared with the reader thread
+        self._changed = threading.Condition()
+        self._backlog: deque[Frame] = deque()
+        self._ended = False
+        self._waiting = False  # frames() has nothing left to do
+        self._first_arrival: float | None = None
+        # Clock time at which stream time 0 was live
+        self._live_origin: float | None = None
+        self._current_s = 0.0
+        self._drain_until_s: float | None = None
 
     @property
     def width(self) -> int:
@@ -244,6 +308,9 @@ class RtmpSource(FrameSource):
             self._w, self._h = src_w, src_h
         self._fps = self._fps or found.get("fps", self._defaults.fps)
 
+    def open(self) -> None:
+        self._resolve_format()
+
     def frames(self) -> Generator[Frame, None, None]:
         self._resolve_format()
         w, h, fps = self.width, self.height, self.fps
@@ -278,46 +345,126 @@ class RtmpSource(FrameSource):
         self._drain = threading.Thread(target=drain_stderr, name="ffmpeg-stderr", daemon=True)
         self._drain.start()
 
-        idx = 0
-        while True:
-            buf = bytearray(w * h * 3)
-            view = memoryview(buf)
-            while view:
-                n = proc.stdout.readinto(view)
-                if not n:
-                    break
-                view = view[n:]
-            if view:
-                break
-            img = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3))
-            # ffmpeg emits a constant frame rate, so the index is the stream's own
-            # clock.  Reading time would drift whenever detection falls behind.
-            yield Frame(image=img, timestamp_ms=idx * 1000.0 / fps, index=idx)
-            idx += 1
+        # Reads ahead: a server disconnects viewers, or drops frames, that take the
+        # stream too slowly, and detection may be slower than the stream.
+        self._reader = threading.Thread(
+            target=self._read_frames, args=(proc, w, h, fps), name="ffmpeg-stdout", daemon=True,
+        )
+        self._reader.start()
 
+        received = 0
+        while (frame := self._next_frame()) is not None:
+            received += 1
+            yield frame
+
+        if self._interrupted or self._drain_until_s is not None:
+            return
         code = proc.wait()
         self._drain.join(timeout=2)
-        if self._interrupted:
-            return
         detail = " | ".join(last_lines)
         if code != 0:
             raise RuntimeError(f"ffmpeg stopped with exit code {code}: {detail or 'no details'}")
-        if idx == 0:
+        if received == 0:
             raise RuntimeError(f"The stream delivered no video frames. {detail}".strip())
+
+    def _next_frame(self) -> Frame | None:
+        with self._changed:
+            while not self._backlog and not self._ended:
+                self._waiting = True
+                timeout = None if self._drain_until_s is None else _DRAIN_SILENCE_S
+                if not self._changed.wait(timeout) and self._drain_until_s is not None:
+                    break
+            self._waiting = False
+            if not self._backlog:
+                return None
+            frame = self._backlog.popleft()
+            self._current_s = frame.timestamp_ms / 1000.0
+            self._changed.notify_all()
+            return frame
+
+    def _read_frames(self, proc: subprocess.Popen, w: int, h: int, fps: float) -> None:
+        room_for = max(2, _MAX_BACKLOG_BYTES // (w * h * 3))
+        idx = 0
+        try:
+            while True:
+                buf = bytearray(w * h * 3)
+                view = memoryview(buf)
+                while view:
+                    n = proc.stdout.readinto(view)
+                    if not n:
+                        return
+                    view = view[n:]
+                img = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3))
+                # ffmpeg emits a constant frame rate, so the index is the stream's own
+                # clock.  Reading time would drift whenever detection falls behind.
+                stream_s = idx / fps
+                with self._changed:
+                    self._note_arrival(time.monotonic(), stream_s)
+                    self._changed.wait_for(lambda: len(self._backlog) < room_for or self._ended)
+                    if self._ended:
+                        return
+                    self._backlog.append(Frame(image=img, timestamp_ms=stream_s * 1000.0, index=idx))
+                    self._changed.notify_all()
+                    if self._drain_until_s is not None and stream_s >= self._drain_until_s:
+                        return
+                idx += 1
+        except (OSError, ValueError):  # the pipe was closed under us
+            pass
+        finally:
+            with self._changed:
+                self._ended = True
+                self._changed.notify_all()
+
+    def _note_arrival(self, now: float, stream_s: float) -> None:
+        origin = now - stream_s
+        if self._first_arrival is None:
+            self._first_arrival = self._live_origin = now
+        elif self._waiting and not self._backlog:
+            # Up to date, whatever happened before (the camera may have paused)
+            self._live_origin = origin
+        else:
+            self._live_origin = min(self._live_origin, origin)
+
+    @property
+    def _is_recording(self) -> bool:
+        """A finished video behind a URL comes as fast as it can be read."""
+        return self._live_origin is not None and self._first_arrival - self._live_origin > _MAX_HEAD_START_S
+
+    @property
+    def lag_s(self) -> float:
+        with self._changed:
+            if not self._backlog or self._live_origin is None or self._is_recording:
+                return 0.0
+            return max(0.0, time.monotonic() - self._live_origin - self._current_s)
+
+    def finish_received(self) -> None:
+        with self._changed:
+            behind = bool(self._backlog) and not self._is_recording
+            if behind and self._drain_until_s is None:
+                # Part of it may still be on its way through ffmpeg or the network
+                self._drain_until_s = time.monotonic() - self._live_origin
+                self._changed.notify_all()
+        if not behind:
+            self.interrupt()
 
     def interrupt(self) -> None:
         with self._lock:
             self._interrupted = True
             if self._proc is not None and self._proc.poll() is None:
                 self._proc.kill()  # nothing to save, and SIGTERM can hang in a network read
+        with self._changed:
+            self._ended = True
+            self._backlog.clear()
+            self._changed.notify_all()
 
     def release(self) -> None:
         self.interrupt()
         proc, self._proc = self._proc, None
         if proc is not None:
             proc.wait()
-            if self._drain is not None:
-                self._drain.join(timeout=2)
+            for thread in (self._drain, self._reader):
+                if thread is not None:
+                    thread.join(timeout=2)
             for pipe in (proc.stdout, proc.stderr):
                 if pipe:
                     pipe.close()

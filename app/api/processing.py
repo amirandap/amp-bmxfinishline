@@ -9,10 +9,12 @@ from importlib.util import find_spec
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from app.api.common import audit, find_video, get_race_or_404
 from app.api.feedback import delete_file, drop_feedback_rows
+from app.api.ws import manager
 from app.models import get_db, get_session_factory
 from app.models.tables import Arrival
 from app.schemas import ProcessStartIn, ProcessStatusOut
@@ -24,7 +26,7 @@ router = APIRouter(prefix="/races/{race_id}/process", tags=["processing"])
 _STREAM_SCHEMES = ("rtmp", "rtmps", "rtsp", "http", "https", "srt")
 
 # Held from the "is it running?" check until the new run has started, so that two
-# clicks on Start can't wipe the arrivals of the run the first one began.
+# clicks on Start can't begin two runs.
 _start_lock = threading.Lock()
 
 
@@ -65,8 +67,28 @@ def _clear_previous_run(db: Session, race_id: str) -> tuple[int, list[str]]:
     return len(detected), evidence + [d for d in {a.burst_dir for a in detected} if d and d not in in_use]
 
 
+def _replace_previous_run(db: Session, race_id: str) -> None:
+    """Drop the earlier results, called by the new run once it has read its first picture.
+
+    Until then a wrong stream address or a detector that won't load leaves them alone.
+    The caller commits; files go, and browsers hear of it, only when that has worked.
+    """
+    count, evidence = _clear_previous_run(db, race_id)
+    audit(db, race_id, "clear_arrivals", {"arrivals_deleted": count})
+
+    def committed(_session: Session) -> None:
+        for path in evidence:
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                delete_file(path)
+        manager.broadcast_sync(race_id, {"type": "arrivals"})
+
+    event.listen(db, "after_commit", committed, once=True)
+
+
 def _check_can_run(input_type: str, source: str) -> None:
-    """Find out now what would otherwise end the run right after the old results went."""
+    """Refuse at once what the run could only report later."""
     if find_spec("ultralytics") is None:
         raise HTTPException(503, "The rider detector (ultralytics) isn't installed, so nothing was deleted")
     if input_type == "file" and extract_frame(source) is None:
@@ -95,9 +117,6 @@ def process_start(race_id: str, body: ProcessStartIn, db: Session = Depends(get_
             raise HTTPException(409, "Pipeline already running for this race")
 
         detail = {"input_type": body.input_type, "input": source, "options": options}
-        old_evidence: list[str] = []
-        if options.get("reset"):
-            detail["arrivals_deleted"], old_evidence = _clear_previous_run(db, race_id)
         if body.input_type == "file":
             race.video_path = source
         audit(db, race_id, "process_start", detail)
@@ -105,9 +124,12 @@ def process_start(race_id: str, body: ProcessStartIn, db: Session = Depends(get_
         db.flush()
 
         # Committed only once the run has started: an exception here rolls it all back.
-        # The run needs nothing from this transaction, and writes only much later.
+        # The run needs nothing from this transaction.
+        on_ready = (lambda run_db: _replace_previous_run(run_db, race_id)) if options.get("reset") else None
         try:
-            pipe = start_pipeline(race_id, get_session_factory(), body.input_type, source, options)
+            pipe = start_pipeline(
+                race_id, get_session_factory(), body.input_type, source, options, on_ready=on_ready,
+            )
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         try:
@@ -116,11 +138,6 @@ def process_start(race_id: str, body: ProcessStartIn, db: Session = Depends(get_
             stop_pipeline(race_id)
             raise
 
-    for path in old_evidence:
-        if os.path.isdir(path):
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            delete_file(path)
     return pipe.status.as_dict()
 
 

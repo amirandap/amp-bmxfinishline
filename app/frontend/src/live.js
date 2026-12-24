@@ -91,6 +91,8 @@ function connect() {
     } else if (message.type === 'arrival') {
       const arrival = arrivalFromMessage(message, id);
       if (arrival) arrivalPushed(arrival);
+    } else if (message.type === 'arrivals') {
+      loadArrivals();
     } else if (message.type === 'error') {
       applyError(message.message);
     }

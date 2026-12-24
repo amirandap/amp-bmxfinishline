@@ -56,8 +56,10 @@ class YoloConfig(BaseModel):
     confidence: float = Field(0.40, ge=0, le=1)
     iou: float = Field(0.45, ge=0, le=1)
     # Longer side of the picture YOLO sees.  Larger finds more riders that partly hide
-    # each other and takes longer.  Rounded up to a multiple of 32.
-    imgsz: int = Field(640, ge=160, le=2560)
+    # each other and takes longer.  Rounded up to a multiple of 32.  A live stream has
+    # to keep up, so it has a setting of its own.
+    imgsz: int = Field(960, ge=160, le=2560)
+    live_imgsz: int = Field(640, ge=160, le=2560)
     # COCO class IDs: 0=person, 1=bicycle.  Include both so the bicycle bbox
     # bottom-center (front-wheel proxy) can be used as the crossing point.
     classes: list[int] = Field(default_factory=lambda: [0, 1])
@@ -116,6 +118,8 @@ class OcrConfig(BaseModel):
     confidence_threshold: float = Field(0.55, ge=0, le=1)
     zoom_scale: float = 2.0
     max_digits: int = Field(3, ge=1, le=8)
+    # A slow machine must not spend minutes on one rider while others wait
+    max_seconds_per_rider: float = Field(15.0, gt=0)
     # Additional scales to try for each crop – empty means only zoom_scale.
     # e.g. [0.5, 1.0, 1.5, 2.0] tries the crop at four scales, then fuses results.
     extra_scales: list[float] = Field(default_factory=lambda: [0.5, 1.0, 1.5])

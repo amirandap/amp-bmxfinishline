@@ -23,6 +23,7 @@ const STATE_TEXT = {
 let version = 0;
 /** First sample of the run, for the time-left estimate. */
 let runStart = null;
+let stoppingSince = null; // when "stopping" was first seen
 
 export function setupProcess() {
   $('#start').addEventListener('click', start);
@@ -52,6 +53,8 @@ export function applyStatus(status) {
   else if (!runStart || status.frames_processed < runStart.frames) {
     runStart = { at: performance.now(), frames: status.frames_processed ?? 0 };
   }
+  if (status.state !== 'stopping') stoppingSince = null;
+  else stoppingSince ??= performance.now();
   emit('status');
 
   // Opening a race in the middle of a run should land on its progress.
@@ -114,7 +117,6 @@ async function start() {
       (call) => call('POST', '/process/start', { input_type: source.type, input: source.input, options }),
       'Processing didn’t start.');
     if (version === before) applyStatus(status);
-    if (reset) loadArrivals();
     refreshRace();
   } catch (error) {
     if (!isStale(error)) toast(`Couldn’t start. ${error.message}`, 'error');
@@ -143,7 +145,7 @@ async function stop() {
   } catch (error) {
     if (!isStale(error)) toast(`Couldn’t stop. ${error.message}`, 'error');
   } finally {
-    $('#stop').disabled = false;
+    render();
   }
 }
 
@@ -158,8 +160,12 @@ function render() {
   $('#start').hidden = active;
   $('#start').textContent = store.arrivals.length ? 'Process again' : 'Start processing';
   $('#stop').hidden = !active;
-  $('#stop').disabled = state === 'stopping';
-  $('#stop').textContent = state === 'stopping' ? 'Stopping…' : 'Stop';
+  // A live run first works off what it had received; a second Stop skips that.
+  // The server takes one within the first second for a double click.
+  const canSkip = state === 'stopping' && !total && performance.now() - stoppingSince > 1500;
+  $('#stop').disabled = state === 'stopping' && !canSkip;
+  $('#stop').textContent = canSkip ? 'Stop now' : state === 'stopping' ? 'Stopping…' : 'Stop';
+  $('#stop').title = canSkip ? 'Skip the video that was received but not checked yet' : '';
   $('#reset-row').hidden = active || !store.arrivals.length;
 
   $('#run').hidden = state === 'idle' && !error;

@@ -11,6 +11,7 @@ from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from app.api.common import audit, find_video, get_race_or_404, race_dir
+from app.api.ws import manager
 from app.models import get_db
 from app.models.tables import AuditLog, Race
 from app.schemas import (
@@ -133,6 +134,7 @@ def delete_race(race_id: str, db: Session = Depends(get_db)):
     db.commit()
     # The audit rows go with the race, so this line is the only record of it
     logger.info("Race deleted  id=%s  name=%r", race_id, name)
+    manager.race_deleted(race_id)
 
     in_use = {Path(p).resolve() for (p,) in db.query(Race.video_path).filter(Race.video_path.is_not(None))}
     _delete_race_folder(race_dir(race_id), in_use)

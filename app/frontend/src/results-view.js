@@ -81,6 +81,7 @@ function describe({ action, detail }) {
     case 'upload_video': return `Uploaded ${d.filename ?? 'a video'}`;
     case 'set_calibration': return 'Saved the calibration';
     case 'process_start': return 'Started processing';
+    case 'clear_arrivals': return `Replaced ${plural(d.arrivals_deleted ?? 0, 'automatic result')} of the previous run`;
     case 'process_stop': return 'Stopped processing';
     default: {
       const text = String(action).replaceAll('_', ' ');

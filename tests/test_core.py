@@ -15,12 +15,12 @@ import pytest
 import yaml
 
 from app.config import AppConfig, OcrConfig, RtmpConfig
-from app.core import ocr
+from app.core import ingest, ocr
 from app.core.burst import BurstBuffer, save_burst
 from app.core.crossing import CrossingDetector, FinishEvent
 from app.core.ingest import FileSource, Frame, RtmpSource
 from app.core.geometry import point_in_polygon, side_of_line, has_crossed, bbox_bottom_center
-from app.core.ocr import fuse_readings, _filter_digits
+from app.core.ocr import fuse_readings, _parse_bib
 from app.core.types import Detection
 
 
@@ -497,24 +497,23 @@ class TestBurst:
 # OCR fusion tests
 # ═══════════════════════════════════════════════════════════════════
 
-class TestFilterDigits:
-    def test_clean(self):
-        assert _filter_digits("123", 3) == "123"
+class TestParseBib:
+    @pytest.mark.parametrize("text,bib", [("123", "123"), ("bib #42!", "42"), ("No 7", "7"), ("BOSS 12", "12")])
+    def test_plain_number(self, text, bib):
+        assert _parse_bib(text, 3) == (bib, True)
 
-    def test_extracts_digits(self):
-        assert _filter_digits("bib #42!", 3) == "42"
+    @pytest.mark.parametrize("text", ["abc", "BOSS", "SOLO", "", "B", "GBR1"])
+    def test_no_number(self, text):
+        assert _parse_bib(text, 3) is None
 
-    def test_truncates_long(self):
-        assert _filter_digits("12345", 3) == "123"
-
-    def test_empty_returns_none(self):
-        assert _filter_digits("abc", 3) is None
-
-    @pytest.mark.parametrize("text,expected", [
-        ("4O", "40"), ("I2", "12"), ("BOSS", None), ("SOLO", None), ("No 7", "7"), ("1 2", "12"),
+    @pytest.mark.parametrize("text,suggestion", [
+        ("1234", "1234"), ("12345678901", "12345678"),  # longer than any bib
+        ("4O", "40"), ("I2", "12"), ("8I2", "812"), ("12S", "125"),  # letters as digits
+        ("B12", "12"), ("G7", "7"), ("S5", "5"), ("123B", "123"),  # class letters
+        ("1 2", "12"), ("12 34", "12"), ("12-34", "12"),  # one number or two?
     ])
-    def test_lookalikes_only_next_to_digits(self, text, expected):
-        assert _filter_digits(text, 3) == expected
+    def test_guesses_are_suggestions(self, text, suggestion):
+        assert _parse_bib(text, 3) == (suggestion, False)
 
 
 class TestFuseReadings:
@@ -723,6 +722,63 @@ class TestExtractBib:
         ocr.extract_bib(frames, frames[-1].detections[0], ONE_SCALE, should_stop=lambda: True)
         assert engine.images == []
 
+    def read(self, engine, texts, cfg=ONE_SCALE, **kwargs):
+        """The result when the frames read as *texts*, one after the other."""
+        texts = iter(texts)
+        engine._read = lambda image: [(t, 0.95) for t in next(texts, ())]
+        frames = _moving_rider_frames()
+        return ocr.extract_bib(frames, frames[-1].detections[0], cfg, **kwargs)
+
+    @staticmethod
+    def approved(result):
+        return result.corroborated and not result.ambiguous
+
+    @pytest.mark.parametrize("text,suggestion", [
+        ("1234", "1234"), ("B12", "12"), ("G7", "7"), ("12 34", "12"), ("4O", "40"),
+    ])
+    def test_a_guess_is_never_approved_however_often_it_is_read(self, engine, text, suggestion):
+        result = self.read(engine, [[text]] * 6)
+        assert result.bib == suggestion and not self.approved(result)
+        assert result.candidates[0]["bib"] == suggestion
+
+    def test_class_letter_does_not_spoil_the_clean_readings(self, engine):
+        result = self.read(engine, [["12"], ["B12"], ["12"], ["12"]])
+        assert result.bib == "12" and self.approved(result)
+
+    @pytest.mark.parametrize("texts,bib", [
+        ([["123"], ["1234"], ["123"], ["1234"], ["123"], []], "123"),
+        ([["123"], ["1234"], ["1234"], ["1234"], ["123"], ["1234"]], "1234"),
+    ])
+    def test_part_of_a_number_that_is_too_long(self, engine, texts, bib):
+        result = self.read(engine, texts)
+        assert result.bib == bib and not self.approved(result)
+        assert {c["bib"] for c in result.candidates} == {"123", "1234"}
+
+    @pytest.mark.parametrize("read_before_stop,approved", [(1, False), (2, True)])
+    def test_interrupted_after_a_few_frames(self, engine, read_before_stop, approved):
+        result = self.read(engine, [["42"]] * 6, should_stop=lambda: len(engine.images) >= read_before_stop)
+        assert result.bib == "42" and self.approved(result) is approved
+
+    def test_time_limit(self, engine, monkeypatch):
+        clock = iter(range(0, 1000, 2))
+        monkeypatch.setattr(ocr.time, "monotonic", lambda: next(clock))
+        cfg = ONE_SCALE.model_copy(update={"max_seconds_per_rider": 5})
+        self.read(engine, [[]] * 6, cfg)
+        assert len(engine.images) == 2
+
+    def test_views_do_not_keep_the_frames(self):
+        frames = _moving_rider_frames()
+        views = ocr.bib_views(frames, frames[-1].detections[0])
+        assert all(crop.base is None for _, crop in views.crops)
+        assert views.nbytes < 0.1 * sum(f.image.nbytes for f in frames)
+
+    def test_earlier_ids_of_the_rider_are_followed(self, engine):
+        frames = _moving_rider_frames()
+        for f in frames[:4]:
+            f.detections = [person(9, 150 + 100 * f.index)]
+        views = ocr.bib_views(frames, frames[-1].detections[0], other_ids=(9,))
+        assert sorted(index for index, _ in views.crops) == list(range(6))
+
 
 @pytest.fixture
 def no_engines(monkeypatch):
@@ -852,6 +908,36 @@ class TestFileSource:
         assert [f.timestamp_ms for f in source.frames()] == pytest.approx(expected)
 
 
+class TestDuration:
+    @staticmethod
+    def seconds(path):
+        source = FileSource(str(path))
+        frames = list(source.frames())
+        source.release()
+        return source.duration_ms / 1000, (frames[-1].timestamp_ms - frames[0].timestamp_ms) / 1000
+
+    @pytest.mark.parametrize("name,args", [
+        ("vfr.mp4", ["-vf", "select='if(lt(t,2),1,not(mod(n,6)))'", "-fps_mode", "vfr"]),
+        ("vfr.mkv", ["-vf", "select='if(lt(t,2),not(mod(n,6)),1)'", "-fps_mode", "vfr"]),
+        ("late.mp4", ["-output_ts_offset", "5"]),
+        ("long_sound.mp4", ["-f", "lavfi", "-i", "sine=d=9", "-map", "0:v", "-map", "1:a"]),
+    ])
+    def test_complete_files(self, tmp_path, name, args):
+        path = tmp_path / name
+        inputs = ["-f", "lavfi", "-i", "testsrc2=s=64x48:r=30:d=4"]
+        subprocess.run(["ffmpeg", "-v", "error", *inputs, *args, str(path)], check=True)
+        claimed, read = self.seconds(path)
+        assert claimed - read < 0.4
+
+    def test_cut_off_file(self, tmp_path):
+        path = tmp_path / "cut.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=10",
+                        "-movflags", "+faststart", str(path)], check=True)
+        path.write_bytes(path.read_bytes()[:int(path.stat().st_size * 0.7)])
+        claimed, read = self.seconds(path)
+        assert claimed == pytest.approx(10, abs=0.1) and claimed - read > 1
+
+
 class TestRtmpSource:
     def test_uses_the_streams_own_format(self, clip):
         # Old code scaled everything to 1920x1080 at 30 fps, away from the calibration
@@ -923,6 +1009,98 @@ class TestRtmpSource:
         assert done == [[]]
         source.release()
 
+    @pytest.fixture
+    def camera(self, tmp_path, monkeypatch):
+        """A stand-in for ffmpeg: 100 frames/s in real time, frame i filled with i."""
+        def start(n=60, history=0, then_silent=False):
+            fake = tmp_path / "ffmpeg"
+            fake.write_text(
+                f"#!{sys.executable}\nimport sys, time\nstart = time.monotonic()\n"
+                f"for i in range({n}):\n"
+                f"    time.sleep(max(0, start + (i - {history}) / 100 - time.monotonic()))\n"
+                "    sys.stdout.buffer.write(bytes([i % 256]) * 24)\n    sys.stdout.flush()\n"
+                f"time.sleep({60 if then_silent else 0})\n"
+            )
+            fake.chmod(0o755)
+            monkeypatch.setenv("PATH", str(tmp_path))
+            return RtmpSource("rtmp://x/y", width=4, height=2, fps=100)
+        return start
+
+    @pytest.mark.parametrize("history", [0, 100])
+    def test_lag(self, camera, history):
+        # A server starts with a second of the past: being that far behind counts as well
+        source = camera(n=history + 60, history=history)
+        lags = []
+        for frame in source.frames():
+            if frame.index == history:
+                time.sleep(0.4)
+            lags.append(source.lag_s)
+        source.release()
+        assert max(lags) == pytest.approx(0.4, abs=0.15)
+        assert lags[-1] < 0.1
+
+    def test_stop_delivers_what_has_been_received(self, camera):
+        source = camera(n=1000)
+        seen = []
+        started = time.monotonic()
+        for frame in source.frames():
+            seen.append(frame.index)
+            if frame.index == 0:
+                started = time.monotonic()
+                time.sleep(0.5)
+                source.finish_received()
+        source.release()
+        assert seen == list(range(len(seen)))
+        assert 45 <= len(seen) <= 75
+        assert time.monotonic() - started < 2
+
+    def test_stop_when_up_to_date_ends_at_once(self, camera, monkeypatch):
+        source = camera(n=1000)
+        for frame in source.frames():
+            if frame.index == 20:
+                time.sleep(0)
+                while source._backlog:
+                    source._next_frame()
+                source.finish_received()
+                started = time.monotonic()
+        assert time.monotonic() - started < 0.5
+        source.release()
+
+    def test_stop_does_not_wait_for_a_stream_that_went_silent(self, camera, monkeypatch):
+        monkeypatch.setattr(ingest, "_DRAIN_SILENCE_S", 0.2)
+        source = camera(n=20, then_silent=True)
+        count = 0
+        for frame in source.frames():
+            count += 1
+            if frame.index == 0:
+                time.sleep(0.5)
+                source.finish_received()
+        source.release()
+        assert count == 20
+
+    def test_backlog_is_limited_and_loses_nothing(self, camera, monkeypatch):
+        monkeypatch.setattr(ingest, "_MAX_BACKLOG_BYTES", 5 * 24)
+        source = camera(n=40)
+        values, longest = [], 0
+        for frame in source.frames():
+            time.sleep(0.015)
+            values.append(int(frame.image[0, 0, 0]))
+            longest = max(longest, len(source._backlog))
+        source.release()
+        assert values == list(range(40)) and longest == 5
+
+    def test_finished_video_behind_a_url_is_not_late(self, camera, monkeypatch):
+        monkeypatch.setattr(ingest, "_MAX_HEAD_START_S", 0.3)
+        source = camera(n=100, history=100)
+        frames = source.frames()
+        next(frames)
+        time.sleep(0.5)
+        next(frames)
+        assert source._backlog and source.lag_s == 0
+        source.finish_received()
+        assert list(frames) == []
+        source.release()
+
     def test_interrupt_before_start(self, clip):
         source = RtmpSource(clip)
         source.interrupt()
@@ -991,10 +1169,12 @@ class TestDetector:
         det.close()
 
     def test_picture_size_is_configurable(self, detection):
-        det = detection.Detector(AppConfig(yolo={"imgsz": 960}))
-        det.detect_and_track(np.zeros((20, 20, 3), np.uint8))
-        assert det._model.calls[0]["imgsz"] == 960
-        det.close()
+        cfg = AppConfig(yolo={"imgsz": 1280, "live_imgsz": 320})
+        for live, size in ((False, 1280), (True, 320)):
+            det = detection.Detector(cfg, live=live)
+            det.detect_and_track(np.zeros((20, 20, 3), np.uint8))
+            assert det._model.calls[0]["imgsz"] == size
+            det.close()
 
     def test_roi_mask_is_computed_once(self, detection, monkeypatch):
         calls = []

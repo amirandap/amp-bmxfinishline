@@ -134,17 +134,17 @@ These matter more than any setting:
 flowchart LR
     V["🎥 Video file<br/>or live stream"] --> D["Detect and track<br/><i>YOLOv8 + ByteTrack</i>"]
     D --> C["Crossing<br/><i>time between frames</i>"]
-    C --> Q[["Queue<br/><i>in crossing order</i>"]]
-    Q --> O["Read the plate<br/><i>EasyOCR, frames vote</i>"]
-    O --> DB[("SQLite or<br/>PostgreSQL")]
+    C -->|rider and time, at once| DB[("SQLite or<br/>PostgreSQL")]
+    C --> O["Read the plate<br/><i>EasyOCR, frames vote</i>"]
+    O -->|plate, a moment later| DB
     DB --> API["FastAPI"]
     API -->|WebSocket| UI["🖥️ Web UI"]
     UI -->|corrections| API
 ```
 
 - **Close finishes:** every rider counts, however small the gap. YOLO sees a rider and their bike as two objects, so matching pairs are joined into one crossing.
-- **Timing never waits for reading:** the position is set at the line, and plates are read afterwards on a separate thread.
-- **Doubt stays visible:** if two numbers are nearly tied, or one is part of the other (`8` and `88`), the rider goes to review.
+- **Timing never waits for reading:** each rider is saved with their time first, and the plate follows. If OCR is slow or fails, you still have the order.
+- **Doubt stays visible:** if two numbers are nearly tied, or one is part of the other (`8` and `88`), the rider goes to review. So does the same number read twice, and a rider who was hidden at the line.
 - **It learns within a race:** confirmed plates become references that give later readings a second opinion.
 
 ## 🎯 Accuracy and limits
@@ -156,10 +156,11 @@ flowchart LR
 |---|:-:|:-:|:-:|
 | Demo clip, two riders 150 ms apart in different lanes | 4 of 4 | ✅ | 4 of 4 |
 | Side-on cyclists, about 0.6 s apart | 4 of 4 | ✅ | 4 of 4 |
-| Side-on cyclists, 100–200 ms apart, one half hidden | **3 of 4** | – | – |
+| Side-on pairs, 100–250 ms apart, one half hidden | **7 of 8** | – | – |
 
-- **Hidden riders can be missed.** In the last test YOLOv8n merged two overlapping riders into one. Film from a higher angle, try a larger model, and use **Add a rider** when someone is missing.
-- **Live video needs power.** On those 4 CPU cores, detection took about 85–175 ms per frame, so 30 fps live needs a GPU or a lower frame rate. Uploaded files just take longer: the 5.5 s demo clip took 16 s.
+- **Hidden riders can be missed.** Seen from the side, two riders 100–200 ms apart can still be counted as one, without a warning. Film from a higher angle, try a larger model, and use **Add a rider** when someone is missing.
+- **Live video needs power.** Those 4 CPU cores can't keep up with 30 fps, so use a GPU or a lower frame rate. The page shows how many seconds it is behind. **Stop** still checks what was received, for up to a minute. Video waiting to be checked can take over 1 GB of memory.
+- **Uploaded files just take longer.** The 5.5 s demo clip took about 20 s.
 - **Not for official results on its own.** It isn't certified timing equipment.
 
 ## ⚙️ Configuration
@@ -171,8 +172,11 @@ Defaults are in [`config.yaml`](config.yaml), with comments. To override one, co
 | `crossing.crossing_point` | `bottom_center` | Filming from the side. Use `front_right` if riders move left to right, `front_left` if right to left: it times the front wheel. |
 | `crossing.crossing_direction` | `any` | People also walk back across the line. |
 | `yolo.model` | `yolov8n.pt` | Riders are missed. `yolov8s.pt` or `rtdetr-l.pt` are slower and more accurate. |
+| `yolo.imgsz` | `960` | Uploads are too slow (`640` found 5 of the 8 riders in the last test above). `1280` was slower and no better. |
+| `yolo.live_imgsz` | `640` | Live video, and your GPU can keep up with more. |
 | `yolo.device` | automatic | You want to force `cpu` or `cuda:0`. |
-| `ocr.max_digits` | `3` | Your plates have more digits. |
+| `ocr.max_digits` | `3` | Your plates have more digits. Longer numbers are suggested, but always sent to review. |
+| `ocr.max_seconds_per_rider` | `15` | Your machine is slow and many plates come back unread. |
 | `ocr.confidence_threshold` | `0.55` | You want more (higher) or fewer (lower) plates sent to review. |
 | `DATABASE_URL` | SQLite in `data/` | You use PostgreSQL. |
 
@@ -216,7 +220,7 @@ curl $API/races/$RACE/export.csv
 | `GET` | `/races/{id}/export.csv` · `/export.json` | Results |
 | `GET` | `/races/{id}/audit` | Change log |
 | `GET` | `/health` · `/health/ready` | Health checks |
-| `WS` | `/races/{id}/ws/log` | Live `status`, `arrival` and `error` events |
+| `WS` | `/races/{id}/ws/log` | Live `status`, `arrival`, `arrivals` and `error` events. `arrival` comes again with the same `id` when the plate is read; `arrivals` means fetch the list again |
 
 </details>
 

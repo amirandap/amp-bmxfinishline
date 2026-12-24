@@ -732,11 +732,12 @@ class TestProcessStart:
                 return {"state": self.state, "frames_processed": 0, "total_frames": 90,
                         "arrivals_detected": 0, "error": None, "camera_moved": False}
 
-        def fake(race_id, session_factory, input_type, source, options=None):
+        def fake(race_id, session_factory, input_type, source, options=None, on_ready=None):
             with session_factory() as db:
                 calls.append({
                     "input_type": input_type, "input": source, "options": options,
                     "arrivals_at_start": db.query(Arrival).filter(Arrival.race_id == race_id).count(),
+                    "on_ready": on_ready,
                 })
             return SimpleNamespace(status=Status(state="running"))
 
@@ -772,10 +773,8 @@ class TestProcessStart:
         add_arrival(race_id, timestamp_ms=1000, auto_position=1, status="AUTO_OK")
         confirmed = add_arrival(race_id, timestamp_ms=2000, auto_position=2, status="MANUAL_OK", bib="7")
         add_arrival(race_id, timestamp_ms=3000, auto_position=3, status="NEEDS_REVIEW")
-        r = client.post(f"/races/{race_id}/process/start", json={
-            "input_type": "file", "input": str(make_video()), "options": {"reset": True},
-        })
-        assert r.status_code == 200, r.text
+        assert self.reset(client, race_id, make_video()).status_code == 200
+        self.first_picture(started)
         assert [a["id"] for a in listing(client, race_id)] == [confirmed]
 
         first = add_arrival(race_id, timestamp_ms=1000, auto_position=1)
@@ -783,9 +782,16 @@ class TestProcessStart:
         assert [a["id"] for a in listing(client, race_id)] == [first, confirmed, third]
 
     def reset(self, client, race_id, source, input_type="file"):
+        """Start a run that replaces the old results; it hasn't read a picture yet."""
         return client.post(f"/races/{race_id}/process/start", json={
             "input_type": input_type, "input": str(source), "options": {"reset": True},
         })
+
+    def first_picture(self, started):
+        """What the pipeline does, on its own session, once it can read the video."""
+        with get_session_factory()() as db:
+            started[-1]["on_ready"](db)
+            db.commit()
 
     def test_reset_keeps_everything_a_person_touched(self, client, race_id, make_video, started):
         url = f"/races/{race_id}/arrivals"
@@ -800,6 +806,7 @@ class TestProcessStart:
         add_arrival(race_id, status="AUTO_OK", timestamp_ms=1800)
 
         assert self.reset(client, race_id, make_video()).status_code == 200
+        self.first_picture(started)
         rows = listing(client, race_id)
         assert [a["id"] for a in rows] == [typed, corrected, untracked, confirmed]
         assert [a["bib"] for a in rows[:2]] == ["77", "13"]
@@ -837,24 +844,40 @@ class TestProcessStart:
 
         # The same request works once nothing stands in the way
         assert self.reset(client, race_id, make_video()).status_code == 200
+        self.first_picture(started)
         assert [a["id"] for a in listing(client, race_id)] == [confirmed]
         assert not Path(exemplar).exists() and not Path(saved["burst_dir"]).exists()
+
+    def test_reset_waits_until_the_new_run_has_a_picture(self, client, race_id, started, evidence, monkeypatch):
+        saved = evidence(RED)
+        add_arrival(race_id, **saved)
+        sent = []
+        monkeypatch.setattr(processing.manager, "broadcast_sync", lambda rid, data: sent.append((rid, data)))
+        assert self.reset(client, race_id, "rtmp://cam/live", "rtmp").status_code == 200
+        assert len(listing(client, race_id)) == 1 and Path(saved["burst_dir"]).is_dir() and not sent
+
+        with get_session_factory()() as db:
+            started[0]["on_ready"](db)
+            assert Path(saved["burst_dir"]).is_dir()  # the caller hasn't committed yet
+            db.commit()
+        assert listing(client, race_id) == [] and not Path(saved["burst_dir"]).exists()
+        assert sent == [(race_id, {"type": "arrivals"})]
+        assert "clear_arrivals" in audit_actions(client, race_id)
 
     def test_reset_removes_only_unused_evidence(self, client, race_id, make_video, started, evidence):
         old, kept = evidence(RED), evidence(BLUE)
         add_arrival(race_id, **old)
         add_arrival(race_id, **kept)
         add_arrival(race_id, status="MANUAL_OK", **kept)
-        client.post(f"/races/{race_id}/process/start", json={
-            "input_type": "file", "input": str(make_video()), "options": {"reset": True},
-        })
+        self.reset(client, race_id, make_video())
+        self.first_picture(started)
         assert not Path(old["burst_dir"]).exists()
         assert Path(kept["burst_dir"]).exists()
 
     def test_without_reset_nothing_is_deleted(self, client, race_id, make_video, started):
         add_arrival(race_id)
         client.post(f"/races/{race_id}/process/start", json={"input_type": "file", "input": str(make_video())})
-        assert started[0]["arrivals_at_start"] == 1
+        assert started[0]["arrivals_at_start"] == 1 and started[0]["on_ready"] is None
 
     @pytest.mark.parametrize("state", ["running", "stopping"])
     def test_running_pipeline_is_not_restarted_or_reset(self, client, race_id, make_video, monkeypatch, state):

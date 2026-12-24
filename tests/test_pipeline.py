@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import types
+import weakref
 
 import cv2
 import numpy as np
@@ -70,6 +71,8 @@ class Script(FrameSource):
                 image[80:120, max(0, int(d.x1)):max(0, int(d.x2)), 0] = 10 * d.track_id
             yield Frame(image, i * 1000 / FPS, i)
 
+    duration_ms = property(lambda self: None if self.live else self.n * 1000 / FPS)
+
     def interrupt(self):
         self.unblock.set()
 
@@ -113,11 +116,18 @@ class World:
         self.messages = []
         self.source = None
         self.source_args = None
+        self.recorder = None
 
         world = self
+        start_recorder = recorder.ArrivalRecorder.start
+
+        def start(rec):
+            world.recorder = rec
+            start_recorder(rec)
+        monkeypatch.setattr(recorder.ArrivalRecorder, "start", start)
 
         class Detector:
-            def __init__(self, cfg):
+            def __init__(self, cfg, fps, live):
                 pass
 
             def detect_and_track(self, image, roi):
@@ -148,10 +158,10 @@ class World:
             db.commit()
             return race.id
 
-    def start(self, source, input_type="file", options=None):
+    def start(self, source, input_type="file", options=None, **kwargs):
         self.source = source
         self.detected = -1
-        return start_pipeline(self.race_id, self.factory, input_type, "x", options)
+        return start_pipeline(self.race_id, self.factory, input_type, "x", options, **kwargs)
 
     def run(self, source, **kwargs):
         pipe = self.start(source, **kwargs)
@@ -212,7 +222,11 @@ def test_messages(world):
     statuses = world.sent("status")
     assert [statuses[0]["state"], statuses[-1]["state"]] == ["running", "finished"]
     assert statuses[-1]["total_frames"] == 40
-    message, = world.sent("arrival")
+    stored, *_, message = world.sent("arrival")
+    # On the board at once, completed under the same id
+    assert (stored["bib"], stored["status"]) == (None, "NEEDS_REVIEW")
+    assert {m["id"] for m in world.sent("arrival")} == {stored["id"]}
+    assert statuses[-1]["arrivals_detected"] == 1
     assert message["arrival"]["bib"] == message["bib"] == "10"
     assert message["position"] == message["arrival"]["effective_position"] == 1
     assert message["arrival"]["has_crop"] is True
@@ -245,7 +259,7 @@ def test_real_video_file(world, tmp_path, monkeypatch):
     writer.release()
 
     class GreenDetector:
-        def __init__(self, cfg):
+        def __init__(self, cfg, fps, live):
             pass
 
         def detect_and_track(self, image, roi):
@@ -368,8 +382,44 @@ def test_database_hiccup_is_retried(world, monkeypatch):
 
 def test_rejected_details_still_leave_an_arrival(world, monkeypatch):
     monkeypatch.setattr(recorder.ArrivalRecorder, "_gallery_confidence", lambda *a: "not a number")
+    world.run(Script({1: moving(0)}))
+    row, = world.arrivals()
+    assert (row.bib, row.status, row.gallery_confidence) == ("10", "NEEDS_REVIEW", None)
+
+
+def test_rejected_box_still_leaves_an_arrival(world, monkeypatch):
+    original = recorder.ArrivalRecorder._insert
+
+    def insert(self, db, event, fields):
+        if "bbox" in fields:
+            raise RuntimeError("cannot store that")
+        return original(self, db, event, fields)
+    monkeypatch.setattr(recorder.ArrivalRecorder, "_insert", insert)
+    world.run(Script({1: moving(0)}))
+    assert [r.bib for r in world.arrivals()] == ["10"]
+
+
+def test_hiccup_while_looking_up_the_race_is_retried(world):
+    # This lookup used to be outside the retry: one locked database, one rider less
+    failures = []
+    original = world.factory
+
+    class Flaky:
+        def __call__(self):
+            session = original()
+            get = session.get
+
+            def flaky(model, *args, **kwargs):
+                if model is Race and world.detected > 5 and not failures:
+                    failures.append(1)
+                    raise RuntimeError("database is locked")
+                return get(model, *args, **kwargs)
+            session.get = flaky
+            return session
+    world.factory = Flaky()
     status = world.run(Script({1: moving(0)}))
-    check_unread(world, status)
+    assert failures and status.error is None
+    assert [r.bib for r in world.arrivals()] == ["10"]
 
 
 def test_unsaveable_arrival_is_reported_and_the_run_goes_on(world, monkeypatch):
@@ -414,33 +464,217 @@ def test_near_tie_is_never_approved(world):
 
 # ── Memory ─────────────────────────────────────────────────────────
 
-def _long_queue(world, monkeypatch, live):
+def _slow_disk(world, monkeypatch, live):
+    """Ten riders, with room for 15 frames; returns the most frames that were held at once."""
     monkeypatch.setattr(recorder, "_MAX_PENDING_BYTES", 15 * W * H * 3)
-    world.engine.read_bib = lambda image: time.sleep(0.005) or [(str(int(image[..., 0].max())), 0.9)]
+    save_burst = recorder.save_burst
+    monkeypatch.setattr(recorder, "save_burst", lambda *a: time.sleep(0.02) or save_burst(*a))
     largest = []
     original = recorder.ArrivalRecorder.submit
 
     def submit(self, event, frames):
         original(self, event, frames)
-        jobs = [*self._waiting, *([self._current] if self._current else [])]
-        largest.append(len({id(f) for j in jobs for f in j.frames}))
+        with self._changed:
+            largest.append(len({id(f) for j in (*self._waiting, *self._unsaved) for f in j.frames}))
     monkeypatch.setattr(recorder.ArrivalRecorder, "submit", submit)
     riders = {tid: moving(200 - 50 * tid) for tid in range(1, 11)}
     world.run(Script(riders, n=60, live=live), input_type="rtmp" if live else "file")
+    assert [r.bib for r in world.arrivals()] == [str(10 * t) for t in range(1, 11)]
     return max(largest)
 
 
-def test_file_waits_for_a_slow_ocr(world, monkeypatch):
-    assert _long_queue(world, monkeypatch, live=False) <= 15
-    assert [r.bib for r in world.arrivals()] == [str(10 * t) for t in range(1, 11)]
+def test_file_waits_for_a_slow_disk(world, monkeypatch):
+    assert _slow_disk(world, monkeypatch, live=False) <= 15
 
 
 def test_live_bursts_are_thinned_but_nobody_is_dropped(world, monkeypatch):
-    _long_queue(world, monkeypatch, live=True)
+    assert _slow_disk(world, monkeypatch, live=True) <= 30
     rows = world.arrivals()
-    assert [r.bib for r in rows] == [str(10 * t) for t in range(1, 11)]
     assert all(os.path.isfile(r.crossing_frame_path) for r in rows)
     assert min(len(os.listdir(r.burst_dir)) for r in rows) < 11
+
+
+def test_slow_ocr_holds_no_frames(world):
+    # Frames used to wait for OCR: a pack of riders in 1080p filled gigabytes
+    release_ocr = threading.Event()
+    world.engine.read_bib = lambda image: [] if release_ocr.wait(10) else []
+    alive = []
+
+    class Counting(Script):
+        def frames(self):
+            for f in super().frames():
+                alive.append(weakref.ref(f.image))
+                yield f
+    pipe = world.start(Counting({t: moving(200 - 50 * t) for t in range(1, 11)}, n=60, live=True), "rtmp")
+    wait_until(lambda: world.recorder and len(world.recorder._unread) == 10)
+    # At most the ring buffer (9) and the burst completed last (11) are left
+    wait_until(lambda: sum(ref() is not None for ref in alive) <= 20)
+    release_ocr.set()
+    assert pipe.join(10)
+
+
+def test_unread_cutouts_are_limited(world, monkeypatch):
+    monkeypatch.setattr(recorder, "_MAX_UNREAD_BYTES", 20_000)
+    release_ocr = threading.Event()
+    world.engine.read_bib = lambda image: release_ocr.wait(10) and [("5", 0.9)]
+    pipe = world.start(Script({t: moving(200 - 50 * t) for t in range(1, 11)}, n=60, live=True), "rtmp")
+    wait_until(lambda: len(world.arrivals()) == 10)
+    wait_until(lambda: pipe.status.error)
+    assert sum(u.views.nbytes for u in world.recorder._unread) <= 2 * 20_000 + 100_000
+    release_ocr.set()
+    assert pipe.join(10)
+    assert "can't keep up" in pipe.status.error
+
+
+# ── The row comes first, the bib later ─────────────────────────────
+
+@pytest.fixture
+def paused_ocr(world):
+    """OCR that waits for a sign; the first rider is stored by then."""
+    release_ocr = threading.Event()
+
+    def read(image):
+        release_ocr.wait(10)
+        return [(str(int(image[..., 0].max())), 0.9)]
+    world.engine.read_bib = read
+    pipe = world.start(Script({1: moving(0)}))
+    wait_until(lambda: any(a.burst_dir for a in world.arrivals()))
+
+    def resume():
+        release_ocr.set()
+        assert pipe.join(10)
+        return world.arrivals()
+    return resume
+
+
+def _change(world, **values):
+    with world.factory() as db:
+        db.query(Arrival).update(values)
+        db.commit()
+
+
+def test_a_correction_made_before_ocr_is_done_stays(world, paused_ocr):
+    _change(world, bib="77", status="MANUAL_OK", edited=True)
+    row, = paused_ocr()
+    assert (row.bib, row.status, row.edited) == ("77", "MANUAL_OK", True)
+    assert row.bib_crop_path and row.burst_dir  # pictures are nobody's opinion
+
+
+def test_an_edit_that_leaves_the_row_in_review_stays(world, paused_ocr):
+    _change(world, timestamp_ms=1.0, edited=True)
+    row, = paused_ocr()
+    assert (row.bib, row.status) == (None, "NEEDS_REVIEW")
+
+
+def test_row_deleted_before_ocr_is_done(world, paused_ocr):
+    with world.factory() as db:
+        db.query(Arrival).delete()
+        db.commit()
+    assert paused_ocr() == []
+    assert get_pipeline(world.race_id).status.error is None
+
+
+def test_row_merged_before_ocr_is_done(world, paused_ocr):
+    _change(world, status="MERGED")
+    sent = len(world.sent("arrival"))
+    assert paused_ocr() == []
+    with world.factory() as db:
+        row = db.query(Arrival).one()
+        assert (row.bib, row.status) == (None, "MERGED")
+    assert len(world.sent("arrival")) == sent
+
+
+def test_same_bib_twice_sends_both_to_review(world):
+    world.engine.read_bib = lambda image: [("10", 0.9)]
+    world.run(Script({1: moving(0), 2: moving(-40)}))
+    assert [(r.bib, r.status) for r in world.arrivals()] == [("10", "NEEDS_REVIEW")] * 2
+    last = {m["id"]: m["status"] for m in world.sent("arrival")}
+    assert list(last.values()) == ["NEEDS_REVIEW"] * 2
+
+
+def test_same_bib_as_a_confirmed_rider(world):
+    calls = []
+
+    def read(image):
+        if int(image[..., 0].max()) == 20 and not calls:
+            calls.append(1)
+            with world.factory() as db:
+                db.query(Arrival).filter_by(track_id=1).update({"edited": True})
+                db.commit()
+        return [("10", 0.9)]
+    world.engine.read_bib = read
+    world.run(Script({1: moving(0), 2: moving(-40)}))
+    assert [r.status for r in world.arrivals()] == ["AUTO_OK", "NEEDS_REVIEW"]
+
+
+def test_same_bib_in_an_earlier_run_is_no_problem(world):
+    world.run(Script({1: moving(0)}))
+    world.run(Script({1: moving(0)}))
+    assert [r.status for r in world.arrivals()] == ["AUTO_OK"] * 2
+
+
+def test_crossing_nobody_saw_needs_review(world):
+    # Hidden from x=150 to 260, then back under a new id
+    world.run(Script({
+        1: lambda i: 10 * i if i <= 15 else None,
+        2: lambda i: 10 * i if i >= 26 else None,
+    }))
+    row, = world.arrivals()
+    assert row.status == "NEEDS_REVIEW"
+    assert row.timestamp_ms == pytest.approx(20 * 1000 / FPS, abs=1)
+
+
+# ── OCR that hangs ─────────────────────────────────────────────────
+
+@pytest.fixture
+def hang(monkeypatch):
+    monkeypatch.setattr(recorder, "_LOAD_TIMEOUT_STOPPING_S", 0.1)
+    monkeypatch.setattr(recorder, "_SKIP_GRACE_S", 0.1)
+    monkeypatch.setattr(recorder, "_STUCK_AFTER_S", 0.1)
+    monkeypatch.setattr(recorder, "_LOAD_NOTICE_S", 0.05)
+    event = threading.Event()
+    yield lambda *args: event.wait(30) and []
+    event.set()
+
+
+def test_hanging_ocr_download_blocks_neither_timing_nor_stop(world, hang):
+    world.engine.ensure_ready = hang
+    pipe = world.start(Script({1: moving(0), 2: moving(-40)}))
+    wait_until(lambda: "still loading" in (pipe.status.error or ""))
+    assert [r.track_id for r in world.arrivals()] == [1, 2]
+    stop_pipeline(world.race_id)
+    assert pipe.join(5)
+    check_unread(world, pipe.status, 2)
+    assert "2 riders are timed" in pipe.status.error
+
+
+def test_hanging_ocr_call_is_given_up(world, hang):
+    world.engine.read_bib = hang
+    world.cfg.ocr.max_seconds_per_rider = 0.1
+    status = world.run(Script({1: moving(0)}))
+    check_unread(world, status)
+    assert "stopped responding" in status.error
+
+
+def test_hanging_ocr_call_does_not_hold_up_a_shutdown(world, hang):
+    world.engine.read_bib = hang
+    world.start(Script({1: moving(0)}))
+    wait_until(lambda: world.arrivals())
+    assert stop_pipeline(world.race_id, wait=5) is True
+
+
+def test_nothing_to_read_means_no_waiting_for_the_engine(world, hang):
+    world.engine.ensure_ready = hang
+    assert world.run(Script({})).error is None
+
+
+def test_run_cut_short_during_ocr_approves_nothing(world):
+    def read(image):
+        get_pipeline(world.race_id).stop(skip_ocr=True)
+        return [("8", 0.99)]
+    world.engine.read_bib = read
+    world.run(Script({1: moving(0)}))
+    assert [r.status for r in world.arrivals()] == ["NEEDS_REVIEW"]
 
 
 # ── Gallery ────────────────────────────────────────────────────────
@@ -481,11 +715,163 @@ def test_video_without_frames(world):
     assert status.state == "error" and "No frames" in status.error
 
 
-def test_truncated_video_is_mentioned(world):
+@pytest.mark.parametrize("claimed_s,warned", [(40 / 30, False), (1.7, False), (1.9, True), (20, True)])
+def test_truncated_video_is_mentioned(world, claimed_s, warned):
     class Truncated(Script):
-        total_frames = 100
+        duration_ms = claimed_s * 1000
+        total_frames = 100000  # as wrong as it gets for a variable frame rate
     status = world.run(Truncated({1: moving(0)}))
-    assert status.state == "finished" and "40 of about 100" in status.error
+    assert status.state == "finished"
+    assert ("broke off at 1.3 s" in (status.error or "")) is warned
+
+
+# ── on_ready ───────────────────────────────────────────────────────
+
+def _forget_old_arrivals(db):
+    db.query(Arrival).delete()
+
+
+def test_on_ready_is_called_once_before_anything_is_stored(world):
+    world.run(Script({1: moving(0)}))
+    old = world.arrivals()[0].id
+    seen = []
+
+    def on_ready(db):
+        seen.append([a.id for a in db.query(Arrival)])
+        _forget_old_arrivals(db)
+    pipe = world.start(Script({2: moving(0), 3: moving(-30)}), on_ready=on_ready)
+    assert pipe.join(10)
+    assert seen == [[old]]
+    assert [r.track_id for r in world.arrivals()] == [2, 3]
+
+
+@pytest.mark.parametrize("broken", ["source", "stream", "first frame", "detector", "detection"])
+def test_on_ready_is_not_called_when_the_run_cannot_work(world, monkeypatch, broken):
+    world.run(Script({1: moving(0)}))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("no luck")
+    source = Script({}, live=True)
+    if broken == "source":
+        monkeypatch.setattr(ingest, "create_source", fail)
+    elif broken == "stream":
+        source.open = fail
+    elif broken == "first frame":
+        source.fail_at = 0
+    elif broken == "detector":
+        monkeypatch.setattr(sys.modules["app.core.detection"], "Detector", fail)
+    else:
+        monkeypatch.setattr(sys.modules["app.core.detection"].Detector, "detect_and_track", fail)
+    called = []
+    pipe = world.start(source, "rtmp", on_ready=lambda db: called.append(1) or _forget_old_arrivals(db))
+    assert pipe.join(10) and pipe.status.state == "error"
+    assert called == [] and len(world.arrivals()) == 1
+
+
+def test_failing_on_ready_is_rolled_back(world):
+    world.run(Script({1: moving(0)}))
+
+    def on_ready(db):
+        _forget_old_arrivals(db)
+        raise RuntimeError("disk full")
+    pipe = world.start(Script({2: moving(0)}), on_ready=on_ready)
+    assert pipe.join(10)
+    assert (pipe.status.state, pipe.status.error) == ("error", "disk full")
+    assert [r.track_id for r in world.arrivals()] == [1]
+
+
+# ── Warnings ───────────────────────────────────────────────────────
+
+def test_all_problems_are_shown_the_most_serious_first(world, monkeypatch):
+    original = recorder.ArrivalRecorder._insert
+
+    def insert(self, db, event, fields):
+        if event.track_id == 2:
+            raise RuntimeError("boom")
+        return original(self, db, event, fields)
+    monkeypatch.setattr(recorder.ArrivalRecorder, "_insert", insert)
+    world.engine.ready_error = "No OCR engine available"
+    status = world.run(Script({1: moving(0), 2: moving(-40)}))
+    lost, unread = status.error.index("could not be saved"), status.error.index("No OCR engine available")
+    assert lost < unread
+
+
+def test_the_same_problem_is_shown_once():
+    pipe = pipeline.ProcessingPipeline("r", None)
+    for _ in range(3):
+        pipe._warn("b", rank=2)
+    pipe._warn("a", rank=0)
+    assert pipe.status.error == "a. b."
+    pipe._warn("c", key="b")
+    assert pipe.status.error == "a. c."
+    pipe._warn(None, key="b")
+    assert pipe.status.error == "a"
+
+
+# ── Live and too slow ──────────────────────────────────────────────
+
+class Behind(Script):
+    """A stream that has delivered everything already while detection is still busy."""
+
+    lag_s = 0.0
+
+    def __init__(self, *args, lag=6.4, **kwargs):
+        super().__init__(*args, live=True, **kwargs)
+        self.lag_s, self.quit, self.drained = lag, False, False
+
+    def frames(self):
+        for f in super().frames():
+            if self.quit:
+                return
+            time.sleep(0.01)
+            yield f
+
+    def finish_received(self):
+        self.drained = True
+
+    def interrupt(self):
+        self.quit = True
+
+
+def test_lag_is_reported_with_a_number(world):
+    pipe = world.start(Behind({}), "rtmp")
+    wait_until(lambda: pipe.status.error)
+    assert "6 s behind" in pipe.status.error
+    world.source.lag_s = 0.2
+    wait_until(lambda: pipe.status.error is None)
+
+
+def test_stop_still_analyses_what_was_received(world):
+    pipe = world.start(Behind({1: moving(0)}), "rtmp")
+    wait_until(lambda: pipe.status.frames_processed >= 3)
+    stop_pipeline(world.race_id)
+    stop_pipeline(world.race_id)  # a double click
+    assert pipe.join(10)
+    assert world.source.drained
+    assert [r.bib for r in world.arrivals()] == ["10"]
+    assert pipe.status.frames_processed == 40
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"wait": 5}])
+def test_second_stop_or_a_waiting_one_ends_that(world, monkeypatch, kwargs):
+    monkeypatch.setattr(pipeline, "_STOP_AGAIN_S", 0.0)
+    pipe = world.start(Behind({}, n=2000), "rtmp")
+    wait_until(lambda: pipe.status.frames_processed >= 3)
+    stop_pipeline(world.race_id)
+    time.sleep(0.05)
+    assert pipe.is_active
+    stop_pipeline(world.race_id, **kwargs)
+    assert pipe.join(2)
+    assert "Riders" not in (pipe.status.error or "")
+
+
+def test_that_takes_a_minute_at_most(world, monkeypatch):
+    monkeypatch.setattr(pipeline, "_DRAIN_LIMIT_S", 0.1)
+    pipe = world.start(Behind({}, n=2000), "rtmp")
+    wait_until(lambda: pipe.status.frames_processed >= 3)
+    stop_pipeline(world.race_id)
+    assert pipe.join(5)
+    assert "Riders may be missing" in pipe.status.error
 
 
 # ── Start / stop ───────────────────────────────────────────────────
@@ -525,10 +911,12 @@ def test_finished_only_after_the_queue_is_empty(world):
     pipe = world.start(Script({1: moving(0)}))
     wait_until(lambda: world.source.released)
     time.sleep(0.05)
-    assert pipe.status.state == "running" and world.arrivals() == []
+    assert pipe.status.state == "running"
+    assert [r.bib for r in world.arrivals()] == [None]
     release_ocr.set()
     assert pipe.join(10)
-    assert pipe.status.state == "finished" and len(world.arrivals()) == 1
+    assert pipe.status.state == "finished"
+    assert [r.bib for r in world.arrivals()] == ["10"]
 
 
 def test_waiting_stop_stores_riders_without_reading_them(world):

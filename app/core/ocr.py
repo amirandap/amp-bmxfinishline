@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -24,7 +25,7 @@ class OcrResult:
     bib: str | None
     confidence: float
     candidates: list[dict]  # [{bib: str, score: float}, ...]
-    # True when more than one reading backs the bib (or only one was possible)
+    # True when more than one view backs the bib (or there was only one to read)
     corroborated: bool = False
     # True when another number is nearly as likely: a person has to look
     ambiguous: bool = False
@@ -204,7 +205,7 @@ def _intersect(a: Box, b: Box) -> Box | None:
 def _bib_regions(
     frames: list[Frame],
     detection: Detection,
-    partner_id: int | None,
+    other_ids: tuple[int, ...],
     reading_zone: list[list[float]] | None,
 ) -> dict[int, tuple[Box, bool]]:
     """{frame index: (region to read, whether the rider is completely inside)}, following the rider.
@@ -216,9 +217,7 @@ def _bib_regions(
         xs, ys = [p[0] for p in reading_zone], [p[1] for p in reading_zone]
         zone = (min(xs), min(ys), max(xs), max(ys))
 
-    tracks = [_track_boxes(frames, detection.track_id)]
-    if partner_id is not None:
-        tracks.append(_track_boxes(frames, partner_id))
+    tracks = [_track_boxes(frames, track_id) for track_id in (detection.track_id, *other_ids)]
 
     regions: dict[int, tuple[Box, bool]] = {}
     for f in frames:
@@ -266,28 +265,42 @@ _DIGIT_SUBS: dict[str, str] = {
 }
 
 
-def _normalize_ocr(text: str) -> str:
-    """Replace common OCR letter-for-digit misreads before digit filtering."""
-    return "".join(_DIGIT_SUBS.get(c, c) for c in text)
+# The database column holds 8 characters
+_LONGEST_SUGGESTION = 8
 
 
-def _filter_digits(text: str, max_digits: int) -> str | None:
-    """Extract 1-max_digits digit string from OCR text, after normalizing lookalikes.
+def _parse_bib(text: str, max_digits: int) -> tuple[str, bool] | None:
+    """(number, certain) read from an OCR text, or None when there is no number in it.
 
-    Lookalikes only count inside a word that is mostly digits: "4O" is 40, but the
-    sponsor "BOSS" isn't 8055, nor is "No 7" 07.
+    Certain means: the text shows exactly this number.  Everything that takes a guess is
+    only a suggestion for a person to check: letters read as digits, a number in two
+    parts, or one longer than any bib in the race.
+
+    Only words that are mostly digits count: "4O" is 40, but the sponsor "BOSS" isn't
+    8055, nor is "No 7" 07.  A letter in front is the rider's class: "B12" is 12.
     """
-    words = [
-        w for w in re.findall(r"[^\W_]+", text)
-        if (n := sum(c in "0123456789" for c in w)) and 2 * n >= len(w)
-    ]
-    normalized = _normalize_ocr("".join(words))
-    digits = re.sub(r"[^0-9]", "", normalized)
-    if 1 <= len(digits) <= max_digits:
-        return digits
-    if len(digits) > max_digits:
-        return digits[:max_digits]
-    return None
+    numbers, certain = [], True
+    for word in re.findall(r"[^\W_]+", text):
+        plain = sum(c in "0123456789" for c in word)
+        if not plain or 2 * plain < len(word):
+            continue
+        certain = certain and plain == len(word)
+        if len(word) > 2 or word[0] not in "Il":  # a "1" more often than a class
+            word = re.sub(r"^[^0-9]+(?=[0-9])", "", word)
+        digits = "".join(_DIGIT_SUBS.get(c, c) for c in word)
+        digits = re.sub(r"[^0-9]", "", digits)
+        if len(digits) > max_digits:  # "123B": the letter isn't one more digit
+            digits = re.sub(r"[^0-9]", "", word)
+        if digits:
+            numbers.append(digits)
+    if not numbers:
+        return None
+    bib = "".join(numbers)
+    if len(numbers) > 1:
+        certain = False
+        if len(bib) > max_digits:
+            bib = max(numbers, key=len)
+    return bib[:_LONGEST_SUGGESTION], certain and len(bib) <= max_digits
 
 
 # ── Fusion: confidence-weighted voting ──────────────────────────────
@@ -353,10 +366,61 @@ def fuse_readings(readings: list[tuple[str, float]], top_n: int = 3) -> OcrResul
     )
 
 
+def _with_suggestions(result: OcrResult, guesses: list[tuple[str, float]], top_n: int = 3) -> OcrResult:
+    """Add uncertain readings to a fused result.  They can raise doubt, never confidence."""
+    if not guesses:
+        return result
+    if result.bib is None:
+        result = fuse_readings(guesses, top_n)
+        result.corroborated = False
+        return result
+
+    scores: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    for bib, conf in guesses:
+        scores[bib] = scores.get(bib, 0.0) + conf
+        counts[bib] = counts.get(bib, 0) + 1
+    own = next((c["score"] for c in result.candidates if c["bib"] == result.bib), 0.0)
+    for bib, score in scores.items():
+        if bib in result.bib:
+            continue
+        # A longer number that keeps coming back: "123" is probably a part of it
+        weight = 2.0 if result.bib in bib and counts[bib] >= 2 else 1.0
+        if weight * score > (1.0 - _CLEAR_MARGIN) * own:
+            result.ambiguous = True
+    likeliest = max(scores, key=scores.get)
+    if result.ambiguous and scores[likeliest] > own:
+        result.bib = likeliest
+
+    totals = {c["bib"]: c["score"] for c in result.candidates}
+    for bib, score in scores.items():
+        totals[bib] = round(totals.get(bib, 0.0) + score, 4)
+    ranked = sorted(totals, key=lambda b: (b == result.bib, totals[b]), reverse=True)
+    result.candidates = [{"bib": b, "score": totals[b]} for b in ranked[:top_n]]
+    if result.ambiguous:
+        result.confidence = round(result.confidence * 0.5, 4)
+    return result
+
+
 # ── Main entry point ────────────────────────────────────────────────
 
 # Frames that have to read the same number before the rest is skipped
 _AGREEING_FRAMES = 3
+
+
+@dataclass
+class BibViews:
+    """The parts of a burst that OCR needs, in reading order.  Holds no whole frames."""
+    crops: list[tuple[int, np.ndarray]]  # (frame index, picture)
+    crossing_frame_index: int | None = None
+
+    @property
+    def nbytes(self) -> int:
+        return sum(image.nbytes for _, image in self.crops)
+
+    def thinned(self, keep: int) -> BibViews:
+        """The first *keep* views, which are the most promising and already spread out."""
+        return BibViews(self.crops[:keep], self.crossing_frame_index)
 
 
 def _spread(frames: list[Frame]) -> list[Frame]:
@@ -365,60 +429,69 @@ def _spread(frames: list[Frame]) -> list[Frame]:
     return [f for offset in range(step) for f in frames[offset::step]]
 
 
-def extract_bib(
+def bib_views(
     burst_frames: list[Frame],
     detection: Detection,
-    cfg: OcrConfig,
     reading_zone: list[list[float]] | None = None,
     crossing_frame_index: int | None = None,
-    partner_id: int | None = None,
-    should_stop: Callable[[], bool] = lambda: False,
-) -> OcrResult:
-    """Run OCR on burst frames at multiple scales and return fused bib result.
+    other_ids: tuple[int, ...] = (),
+) -> BibViews:
+    """Cut out where the rider's number is expected in each frame of a burst.
 
     Each frame is cropped to where the rider was in *that* frame (a rider moves
     several metres during a burst), using the boxes in ``Frame.detections`` of the
-    crossing track and, if given, of its *partner_id* (person ↔ bicycle).  Frames
-    without the rider are skipped.
+    crossing track and of *other_ids*, the same rider's other tracks (person ↔ bicycle,
+    ids from before the tracker lost them).  Frames without the rider are skipped.
 
-    Frames are processed in approach-first order (pre-crossing frames before
-    post-crossing frames) because the rider's bib faces the camera during
-    approach but is hidden after passing.  Frames that show only part of the rider
-    come last, and the rest are sampled across the whole burst: neighbouring frames
-    make the same mistake.  Reading stops early once several frames agree clearly
-    with enough confidence, or when *should_stop* returns True.
-
-    Each crop is processed at ``cfg.zoom_scale`` *and* every scale in
-    ``cfg.extra_scales``.  Raises OcrUnavailableError when there is no engine.
+    Frames are in approach-first order (pre-crossing frames before post-crossing
+    frames) because the rider's bib faces the camera during approach but is hidden
+    after passing.  Frames that show only part of the rider come last, and the rest are
+    sampled across the whole burst: neighbouring frames make the same mistake.
     """
-    engine = get_ocr_engine(cfg.engine)
-    engine.ensure_ready()
-
-    scales = sorted({s for s in (cfg.zoom_scale, *cfg.extra_scales) if s > 0}) or [1.0]
-    regions = _bib_regions(burst_frames, detection, partner_id, reading_zone)
+    regions = _bib_regions(burst_frames, detection, other_ids, reading_zone)
     groups: dict[tuple[bool, bool], list[Frame]] = {}
     for f in burst_frames:
         if f.index in regions:
             after = crossing_frame_index is not None and f.index > crossing_frame_index
             groups.setdefault((not regions[f.index][1], after), []).append(f)
-    frames = [f for key in sorted(groups) for f in _spread(groups[key])]
+    crops = []
+    for f in (f for key in sorted(groups) for f in _spread(groups[key])):
+        crop = _crop(f.image, regions[f.index][0])
+        if crop.size:
+            crops.append((f.index, crop.copy()))  # a view would keep the whole frame alive
+    return BibViews(crops, crossing_frame_index)
 
+
+def read_bib(
+    views: BibViews,
+    cfg: OcrConfig,
+    should_stop: Callable[[], bool] = lambda: False,
+) -> OcrResult:
+    """Run OCR on a rider's views at multiple scales and return the fused bib result.
+
+    Reading stops early once several frames agree clearly with enough confidence, after
+    ``cfg.max_seconds_per_rider``, or when *should_stop* returns True.  Each view is
+    processed at ``cfg.zoom_scale`` *and* every scale in ``cfg.extra_scales``.
+    Raises OcrUnavailableError when there is no engine.
+    """
+    engine = get_ocr_engine(cfg.engine)
+    engine.ensure_ready()
+    deadline = time.monotonic() + cfg.max_seconds_per_rider
+
+    scales = sorted({s for s in (cfg.zoom_scale, *cfg.extra_scales) if s > 0}) or [1.0]
     readings: list[tuple[str, float]] = []
+    guesses: list[tuple[str, float]] = []
     # Best view of each bib: bib → (confidence, crop), and the frames it was read in
     best_view: dict[str, tuple[float, np.ndarray]] = {}
     seen_in: dict[str, set[int]] = {}
-    crops: dict[int, np.ndarray] = {}
     calls = failures = 0
     last_error: Exception | None = None
+    interrupted = False
 
-    for bf in frames:
-        crop = _crop(bf.image, regions[bf.index][0])
-        if crop.size == 0:
-            continue
-        crops[bf.index] = crop
-
+    for index, crop in views.crops:
         for scale in scales:
-            if should_stop():
+            interrupted = should_stop() or time.monotonic() > deadline
+            if interrupted:
                 break
             scaled = crop
             if scale != 1.0:
@@ -431,20 +504,23 @@ def extract_bib(
                 failures += 1
                 last_error = e
                 if failures == 1:
-                    logger.warning("OCR error frame=%d scale=%.1f: %s", bf.index, scale, e)
+                    logger.warning("OCR error frame=%d scale=%.1f: %s", index, scale, e)
                 continue
             for text, conf in texts:
-                bib = _filter_digits(text, cfg.max_digits)
-                if bib:
-                    readings.append((bib, conf))
-                    seen_in.setdefault(bib, set()).add(bf.index)
-                    if bib not in best_view or conf > best_view[bib][0]:
-                        best_view[bib] = (conf, crop)
+                parsed = _parse_bib(text, cfg.max_digits)
+                if parsed is None:
+                    continue
+                bib, certain = parsed
+                (readings if certain else guesses).append((bib, conf))
+                if certain:
+                    seen_in.setdefault(bib, set()).add(index)
+                if bib not in best_view or conf > best_view[bib][0]:
+                    best_view[bib] = (conf, crop)
 
-        if should_stop():
+        if interrupted:
             break
         if readings:
-            interim = fuse_readings(readings)
+            interim = _with_suggestions(fuse_readings(readings), guesses)
             if (
                 interim.confidence >= cfg.confidence_threshold
                 and not interim.ambiguous
@@ -452,19 +528,40 @@ def extract_bib(
             ):
                 break
 
-    result = fuse_readings(readings)
+    result = _with_suggestions(fuse_readings(readings), guesses)
     if result.bib is not None:
-        result.corroborated = len(seen_in[result.bib]) >= min(2, len(crops))
-        result.crop = best_view[result.bib][1].copy()
-    elif crops:
+        # One view is enough only if there was no other, not if the others weren't read
+        needed = 2 if interrupted else min(2, len(views.crops))
+        result.corroborated = len(seen_in.get(result.bib, ())) >= needed
+        result.crop = best_view[result.bib][1]
+    elif views.crops:
         # No number found: keep the rider's view nearest to the line for a person to read
-        target = crossing_frame_index if crossing_frame_index is not None else max(crops)
-        nearest = min(crops, key=lambda index: abs(index - target))
-        result.crop = crops[nearest].copy()
+        target = views.crossing_frame_index
+        if target is None:
+            target = max(index for index, _ in views.crops)
+        result.crop = min(views.crops, key=lambda view: abs(view[0] - target))[1]
     if calls and failures == calls:
         result.error = str(last_error)
     logger.info(
-        "OCR result  bib=%s  conf=%.3f  readings=%d  calls=%d  failures=%d  candidates=%s",
-        result.bib, result.confidence, len(readings), calls, failures, result.candidates,
+        "OCR result  bib=%s  conf=%.3f  readings=%d+%d  calls=%d  failures=%d  interrupted=%s  candidates=%s",
+        result.bib, result.confidence, len(readings), len(guesses), calls, failures, interrupted,
+        result.candidates,
     )
     return result
+
+
+def extract_bib(
+    burst_frames: list[Frame],
+    detection: Detection,
+    cfg: OcrConfig,
+    reading_zone: list[list[float]] | None = None,
+    crossing_frame_index: int | None = None,
+    partner_id: int | None = None,
+    should_stop: Callable[[], bool] = lambda: False,
+) -> OcrResult:
+    """``bib_views`` and ``read_bib`` in one go."""
+    other_ids = () if partner_id is None else (partner_id,)
+    return read_bib(
+        bib_views(burst_frames, detection, reading_zone, crossing_frame_index, other_ids),
+        cfg, should_stop,
+    )
