@@ -884,6 +884,7 @@ class TestProcessStart:
         add_arrival(race_id)
         busy = SimpleNamespace(status=SimpleNamespace(state=state))
         monkeypatch.setattr(processing, "get_pipeline", lambda _rid: busy)
+        monkeypatch.setattr(processing, "find_spec", lambda name: object())
         r = client.post(f"/races/{race_id}/process/start", json={
             "input_type": "file", "input": str(make_video()), "options": {"reset": True},
         })

@@ -232,7 +232,7 @@ curl --json '{"input_type": "rtmp", "input": "rtmp://192.168.1.20/live/finish", 
   $API/races/$RACE/process/start
 ```
 
-`input` accepts `rtmp`, `rtmps`, `rtsp`, `http`, `https` and `srt` addresses. The size and frame rate are detected when you leave them out. Streaming has only been tested with a local file through the same FFmpeg path, so try your setup before race day.
+`input` accepts `rtmp`, `rtmps`, `rtsp`, `http`, `https` and `srt` addresses. The size and frame rate are detected when you leave them out. Streaming has only been tested with local sources, not with a real camera, so try your setup before race day.
 
 </details>
 
@@ -240,7 +240,7 @@ curl --json '{"input_type": "rtmp", "input": "rtmp://192.168.1.20/live/finish", 
 
 ```bash
 make dev     # API on :8000, UI with live reload on :5173
-make test    # backend and UI tests (no GPU or models needed)
+make test    # backend and UI tests (needs FFmpeg, but no GPU or models)
 make lint
 make help    # everything else
 ```

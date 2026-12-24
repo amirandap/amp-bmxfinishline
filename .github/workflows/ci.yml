@@ -37,6 +37,8 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: requirements/*.txt
+      # The tests make small videos with it and read them back; the runner has none
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       # No requirements/ml.txt: the tests fake the detector and OCR, so torch is not needed
       - run: pip install -r requirements/core.txt -r requirements/dev.txt
       - run: python -m pytest
