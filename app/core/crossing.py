@@ -3,20 +3,32 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import math
+from collections import deque
+from dataclasses import dataclass, field
+from statistics import median
 
 from app.core.geometry import has_crossed, side_of_line
 from app.core.types import Detection
 
 logger = logging.getLogger(__name__)
 
-# A track that starts this soon after a finished one vanished, in the same place,
-# is the same rider under a new id.  Kept short: at race speed the next rider can
-# be on the same spot a moment later.
+# A finished track that vanishes and starts again this soon, where the rider would be
+# by then, is the same rider under a new id.  "Where" is strict (a fraction of the box
+# width): at race speed the next rider is on the same spot a moment later.
 _REAPPEAR_MS = 300.0
+_REAPPEAR_OFFSET = 0.1
+# A rider hidden while crossing (by a post, a marshal) comes back under a new id beyond
+# the line.  Longest gap that is still bridged, and frames needed to know the new
+# track's direction.
+_JOIN_MS = 1500.0
+_JOIN_MIN_FRAMES = 3
 # A person and a bicycle can only belong together when they overlapped in at least
 # this share of the frames that show both.
 _PAIR_MIN_SHARE = 0.5
+# ... with the rider's middle no farther from the bicycle's than this fraction of the
+# wider box.  9 in 10 COCO photos of one person on one bicycle are below it.
+_PAIR_MAX_OFFSET = 0.3
 # Tracker ids are never reused within a run; forget the ones not seen for a while.
 _FORGET_MS = 60_000.0
 
@@ -31,6 +43,10 @@ class FinishEvent:
     interpolated: bool = False  # True when timestamp was sub-frame refined
     # The same rider's other track (person for a bicycle, bicycle for a person)
     partner_id: int | None = None
+    # Earlier ids of these two tracks, from before the tracker lost them
+    former_ids: tuple[int, ...] = ()
+    # False when nobody saw the crossing: the rider was hidden and turned up beyond the line
+    observed: bool = True
 
 
 @dataclass
@@ -51,11 +67,31 @@ class _Track:
     side_point: tuple[float, float] = (0.0, 0.0)
     touched: tuple[float, tuple[float, float]] | None = None
     person_votes: int = 0  # > 0: mostly a person, otherwise mostly a bicycle
+    # Recent (time, reference point), to tell where the track is heading
+    path: deque[tuple[float, tuple[float, float]]] = field(default_factory=lambda: deque(maxlen=60))
+    width: float = 0.0  # widest box: what is left of a rider behind a post is narrow
+    frames: int = 0
+    former_ids: tuple[int, ...] = ()
     rider: _Rider | None = None  # set once finished
 
     @property
     def finished(self) -> bool:
         return self.rider is not None
+
+    def velocity(self) -> tuple[float, float] | None:
+        """px per ms over the recent path; None for a single sighting.
+
+        Median over halves of the path, because the last boxes before a rider
+        disappears behind something shrink instead of moving.
+        """
+        n = len(self.path)
+        if n < 2:
+            return None
+        half = max(1, n // 2)
+        steps = [(self.path[i], self.path[i + half]) for i in range(n - half)]
+        return tuple(
+            median((b[1][axis] - a[1][axis]) / (b[0] - a[0]) for a, b in steps) for axis in (0, 1)
+        )
 
     @property
     def is_person(self) -> bool:
@@ -132,10 +168,17 @@ class CrossingDetector:
         both, and they are each other's best fit.  Matching is one-to-one, so two
         overlapping riders keep their own bicycle.
       - re-appeared: the finished track vanished and this one started right after
-        it on the same spot.
+        it, where that rider would be by then.
 
     Two tracks of the same kind that were ever visible in the same frame are two
     riders, however much their boxes overlap.
+
+    Hidden crossings
+    ----------------
+    A track that vanished on its way to the line is continued by one that starts
+    beyond it, if time, distance and direction fit.  The crossing time is then an
+    estimate and the event says so (``observed=False``).  A track that merely starts
+    beyond the line is nobody's crossing.
     """
 
     def __init__(
@@ -180,10 +223,14 @@ class CrossingDetector:
             self._compare_people_and_bikes(detections)
 
         crossings: list[tuple[float, bool, Detection]] = []
+        unobserved: set[int] = set()
         for det in detections:
             crossed = self._advance(det, timestamp_ms)
             if crossed is not None:
                 crossings.append((*crossed, det))
+        for tid, crossed in self._join_hidden_crossings(detections, timestamp_ms):
+            unobserved.add(tid)
+            crossings.append((*crossed, self._tracks[tid].last_box))
         # Two riders crossing within one frame are ordered by their interpolated times
         crossings.sort(key=lambda c: c[0])
 
@@ -206,19 +253,23 @@ class CrossingDetector:
 
             track.rider = _Rider([tid])
             self._last_event_ts = timestamp_ms
+            partner = max(
+                partners.get(tid, []), key=lambda o: self._tracks[o].last_seen_ms, default=None,
+            )
             events.append(FinishEvent(
                 track_id=tid,
                 timestamp_ms=refined_ts,
                 frame_index=frame_index,
                 detection=det,
                 interpolated=interpolated,
-                partner_id=max(
-                    partners.get(tid, []), key=lambda o: self._tracks[o].last_seen_ms, default=None,
-                ),
+                partner_id=partner,
+                former_ids=track.former_ids + tuple(o for o in partners.get(tid, []) if o != partner)
+                + (self._tracks[partner].former_ids if partner is not None else ()),
+                observed=tid not in unobserved,
             ))
             logger.info(
-                "FINISH  track=%d  ts=%.3f ms  interpolated=%s  pos=(%.0f,%.0f)",
-                tid, refined_ts, interpolated, *self._ref_point(det),
+                "FINISH  track=%d  ts=%.3f ms  interpolated=%s  observed=%s  pos=(%.0f,%.0f)",
+                tid, refined_ts, interpolated, tid not in unobserved, *self._ref_point(det),
             )
 
         self._prune(timestamp_ms)
@@ -233,6 +284,9 @@ class CrossingDetector:
         track.last_seen_ms = ts
         track.last_box = det
         track.person_votes += 1 if det.class_id == 0 else -1
+        track.width = max(track.width, det.x2 - det.x1)
+        track.frames += 1
+        track.path.append((ts, self._ref_point(det)))
 
     def _advance(self, det: Detection, ts: float) -> tuple[float, bool] | None:
         """Move the track to its new position; return (crossing time, interpolated) if it crossed."""
@@ -253,11 +307,18 @@ class CrossingDetector:
 
         if not has_crossed(prev, curr):
             return None
+        return self._crossing(det.track_id, prev, prev_ts, prev_point, touched, curr, ts, point)
 
+    def _crossing(
+        self, tid: int, prev: float, prev_ts: float, prev_point: tuple[float, float],
+        touched: tuple[float, tuple[float, float]] | None,
+        curr: float, ts: float, point: tuple[float, float],
+    ) -> tuple[float, bool] | None:
+        """(crossing time, interpolated) for a move from one side to the other, if it counts."""
         if not _direction_matches(prev, curr, self._direction):
             # Not finished: the rider may cross again in the correct direction
             # (e.g. practice run in wrong direction).
-            logger.debug("Crossing suppressed by direction filter  track=%d", det.track_id)
+            logger.debug("Crossing suppressed by direction filter  track=%d", tid)
             return None
 
         # ── Sub-frame timestamp interpolation ─────────────────────────
@@ -279,7 +340,7 @@ class CrossingDetector:
             )
 
         if not self._within_line(cross_point):
-            logger.debug("Crossing outside the finish line's end points ignored  track=%d", det.track_id)
+            logger.debug("Crossing outside the finish line's end points ignored  track=%d", tid)
             return None
         return (cross_ts, True) if self._interpolate else (ts, False)
 
@@ -304,6 +365,91 @@ class CrossingDetector:
             ids: pair for ids, pair in self._pairs.items() if all(tid in self._tracks for tid in ids)
         }
 
+    # ── Riders hidden while crossing ───────────────────────────────
+
+    def _join_hidden_crossings(
+        self, detections: list[Detection], ts: float,
+    ) -> list[tuple[int, tuple[float, bool]]]:
+        """Connect tracks that vanished before the line to new ones beyond it."""
+        found: list[tuple[int, tuple[float, bool]]] = []
+        starters = [
+            det.track_id for det in detections
+            if (t := self._tracks[det.track_id]).frames >= _JOIN_MIN_FRAMES
+            and not t.finished and not t.former_ids
+            and ts - t.first_seen_ms <= _JOIN_MS
+            and self._still_on_first_side(t)
+        ]
+        if not starters:
+            return found
+        partners = self._match_people_to_bikes() if self._dedup_overlap > 0 else {}
+        fits: list[tuple[float, int, int]] = []
+        for new in starters:
+            if self._already_finished_as(new, partners.get(new, [])) is not None:
+                continue  # the other half of a rider who has finished
+            for old, track in self._tracks.items():
+                error = self._continuation_error(track, self._tracks[new]) if old != new else None
+                if error is not None:
+                    fits.append((error, old, new))
+
+        used: set[int] = set()
+        for _, old, new in sorted(fits):
+            if old in used or new in used:
+                continue
+            used.update((old, new))
+            before, after = self._tracks[old], self._tracks[new]
+            if before.finished:
+                continue  # a finisher who got a new id on the way out
+            first_ts, first_point = after.first_seen_ms, self._ref_point(after.first_box)
+            side = side_of_line(*first_point, self._finish_line)
+            if not has_crossed(before.side, side):
+                continue  # still on the same side: nothing to add, it will cross by itself
+            crossed = self._crossing(
+                new, before.side, before.last_seen_ms, self._ref_point(before.last_box),
+                before.touched, side, first_ts, first_point,
+            )
+            self._continue_as(old, new)
+            if crossed is not None:
+                found.append((new, crossed))
+        return found
+
+    def _still_on_first_side(self, track: _Track) -> bool:
+        first = side_of_line(*self._ref_point(track.first_box), self._finish_line)
+        return first != 0.0 and track.side != 0.0 and (first > 0) == (track.side > 0)
+
+    def _continuation_error(self, old: _Track, new: _Track) -> float | None:
+        """How far *new* starts from where *old* was heading (px), or None if it isn't that rider."""
+        gap = new.first_seen_ms - old.last_seen_ms
+        if not 0 < gap <= _JOIN_MS or old.is_person != new.is_person:
+            return None
+        v_old, v_new = old.velocity(), new.velocity()
+        if v_old is None or v_new is None:
+            return None
+        speed_old, speed_new = math.hypot(*v_old), math.hypot(*v_new)
+        if speed_old * gap < 0.05 * old.width and not old.finished:
+            return None  # was standing: that isn't somebody about to cross
+        if v_old[0] * v_new[0] + v_old[1] * v_new[1] < 0.5 * speed_old * speed_new and not old.finished:
+            return None  # other direction
+        x0, y0 = self._ref_point(old.last_box)
+        x1, y1 = self._ref_point(new.first_box)
+        error = math.hypot(x0 + v_old[0] * gap - x1, y0 + v_old[1] * gap - y1)
+        # The box shrinks before the rider is gone and starts small, which moves its
+        # middle by up to half a width at either end; speed may have changed a little.
+        allowed = 0.5 * (old.width + new.width) + 0.3 * speed_old * gap
+        return error if error <= allowed else None
+
+    def _continue_as(self, old: int, new: int) -> None:
+        """From here on *new* is the same object as *old*."""
+        before, after = self._tracks.pop(old), self._tracks[new]
+        after.first_seen_ms, after.first_box = before.first_seen_ms, before.first_box
+        after.person_votes += before.person_votes
+        after.former_ids = (*before.former_ids, old)
+        for pid, bid in [ids for ids in self._pairs if old in ids]:
+            pair = self._pairs.pop((pid, bid))
+            total = self._pairs.setdefault((new if pid == old else pid, new if bid == old else bid), _Pair())
+            total.together += pair.together
+            total.overlapping += pair.overlapping
+            total.matched += pair.matched
+
     # ── One event per rider ────────────────────────────────────────
 
     def _compare_people_and_bikes(self, detections: list[Detection]) -> None:
@@ -316,7 +462,9 @@ class CrossingDetector:
                 pair = self._pairs.setdefault((p.track_id, b.track_id), _Pair())
                 pair.together += 1
                 if _pair_overlap(p, b) > self._dedup_overlap:
-                    pair.overlapping += 1
+                    offset = abs((p.x1 + p.x2) - (b.x1 + b.x2)) / 2.0
+                    if offset <= _PAIR_MAX_OFFSET * max(p.x2 - p.x1, b.x2 - b.x1):
+                        pair.overlapping += 1
                     # Rider above the middle of the bicycle, feet just above its wheels.
                     # Squared, so that the total is lowest when nobody is paired across.
                     dx = ((p.x1 + p.x2) - (b.x1 + b.x2)) / 2.0 / (b.x2 - b.x1)
@@ -348,6 +496,7 @@ class CrossingDetector:
         candidates = [
             ids for ids, pair in self._pairs.items()
             if pair.matched and pair.overlapping >= _PAIR_MIN_SHARE * pair.together
+            and self._move_together(*ids)
         ]
         matched: list[tuple[int, int]] = []
         for pid, bid in sorted(candidates, key=lambda ids: -self._pairs[ids].matched):
@@ -363,6 +512,18 @@ class CrossingDetector:
             partners.setdefault(bid, []).append(pid)
         return partners
 
+    def _move_together(self, pid: int, bid: int) -> bool:
+        """False for a marshal standing at the line and the bicycle that passes them."""
+        person, bike = self._tracks[pid], self._tracks[bid]
+        v_person, v_bike = person.velocity(), bike.velocity()
+        if v_person is None or v_bike is None:
+            return True
+        # Only standing still counts.  Boxes that are partly hidden, or just coming out
+        # from behind something, seem to move at quite a different speed.
+        slower, faster = sorted((math.hypot(*v_person), math.hypot(*v_bike)))
+        span = min(person.path[-1][0] - person.path[0][0], bike.path[-1][0] - bike.path[0][0])
+        return slower > 0.25 * faster or (faster - slower) * span <= 0.15 * max(person.width, bike.width)
+
     def _already_finished_as(self, tid: int, partners: list[int]) -> _Rider | None:
         """The finished rider this track belongs to, or None for a new finisher."""
         if self._dedup_overlap <= 0:
@@ -377,14 +538,23 @@ class CrossingDetector:
         for other_id, other in self._tracks.items():
             if other_id == tid or not other.finished:
                 continue
-            gap = track.first_seen_ms - other.last_seen_ms
             if (
-                0 < gap <= _REAPPEAR_MS
+                self._reappeared(other, track)
                 and overlap_ratio(track.first_box, other.last_box) > self._dedup_overlap
                 and not self._is_someone_else(tid, other.rider)
             ):
                 return other.rider
         return None
+
+    def _reappeared(self, other: _Track, track: _Track) -> bool:
+        gap = track.first_seen_ms - other.last_seen_ms
+        velocity = other.velocity()
+        if not 0 < gap <= _REAPPEAR_MS or velocity is None:
+            return False
+        x0, y0 = self._ref_point(other.last_box)
+        x1, y1 = self._ref_point(track.first_box)
+        offset = math.hypot(x0 + velocity[0] * gap - x1, y0 + velocity[1] * gap - y1)
+        return offset <= _REAPPEAR_OFFSET * other.width
 
     def _is_someone_else(self, tid: int, rider: _Rider) -> bool:
         """True when *rider* already has a track of this kind that was visible together with *tid*."""

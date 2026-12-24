@@ -23,6 +23,14 @@ def point_in_polygon(px: float, py: float, polygon: list[list[float]]) -> bool:
     return inside
 
 
+def distance_outside(px: float, py: float, polygon: list[list[float]]) -> float:
+    """How far a point is outside *polygon*, in pixels; 0 on the edge, negative inside."""
+    import cv2
+
+    contour = np.array(polygon, dtype=np.float32).reshape((-1, 1, 2))
+    return -cv2.pointPolygonTest(contour, (float(px), float(py)), True)
+
+
 # ── Side of a directed line ────────────────────────────────────────
 
 def side_of_line(

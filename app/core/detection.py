@@ -13,7 +13,7 @@ import yaml
 from ultralytics import YOLO
 
 from app.config import AppConfig
-from app.core.geometry import point_in_polygon, polygon_mask
+from app.core.geometry import distance_outside, polygon_mask
 from app.core.types import Detection
 
 logger = logging.getLogger(__name__)
@@ -27,15 +27,15 @@ def _remove_file(path: str) -> None:
 
 
 class Detector:
-    """YOLO detector + tracker wrapper."""
+    """YOLO detector + tracker wrapper for one video of *fps* frames per second."""
 
-    def __init__(self, cfg: AppConfig):
+    def __init__(self, cfg: AppConfig, fps: float = 30.0):
         self._cfg = cfg
         device = cfg.yolo.device or None
         self._model = YOLO(cfg.yolo.model)
         if device:
             self._model.to(device)
-        self._tracker_cfg = self._build_tracker_yaml(cfg)
+        self._tracker_cfg = self._build_tracker_yaml(cfg, fps)
         self._cleanup = weakref.finalize(self, _remove_file, self._tracker_cfg)
         self._mask: np.ndarray | None = None
         self._mask_key: tuple | None = None
@@ -47,7 +47,7 @@ class Detector:
     # Ultralytics accepts a YAML file or built-in name for tracker config.
     # We write a temp YAML so we can customise params.
     @staticmethod
-    def _build_tracker_yaml(cfg: AppConfig) -> str:
+    def _build_tracker_yaml(cfg: AppConfig, fps: float = 30.0) -> str:
         # Every key the tracker class reads has to be there: a custom file replaces
         # ultralytics' own bytetrack.yaml / botsort.yaml instead of extending it.
         tracker_dict = {
@@ -55,7 +55,9 @@ class Detector:
             "track_high_thresh": cfg.tracker.track_high_thresh,
             "track_low_thresh": cfg.tracker.track_low_thresh,
             "new_track_thresh": max(cfg.tracker.new_track_thresh, cfg.yolo.confidence),
-            "track_buffer": cfg.tracker.track_buffer,
+            # Configured in frames at 30 fps: a rider stays hidden for a time, not for a
+            # number of frames, and at 120 fps 30 frames are only a quarter of a second.
+            "track_buffer": max(1, round(cfg.tracker.track_buffer * min(max(fps, 5.0), 240.0) / 30.0)),
             "match_thresh": cfg.tracker.match_thresh,
             "fuse_score": True,
         }
@@ -103,6 +105,7 @@ class Detector:
             # Starting a track takes yolo.confidence, see _build_tracker_yaml.
             conf=min(self._cfg.yolo.confidence, self._cfg.tracker.track_low_thresh),
             iou=self._cfg.yolo.iou,
+            imgsz=self._cfg.yolo.imgsz,
             classes=self._cfg.yolo.classes,
             tracker=self._tracker_cfg,
             verbose=False,
@@ -125,8 +128,9 @@ class Detector:
                 track_id=tid, x1=x1, y1=y1, x2=x2, y2=y2,
                 confidence=conf, class_id=cls,
             )
-            # Filter: bottom-center must be inside ROI
-            if roi_polygon and not point_in_polygon(*det.bottom_center, roi_polygon):
+            # Filter: bottom-center must be inside ROI.  With some tolerance: a box that
+            # is cut off by the picture or by the ROI mask ends on the edge or just past it.
+            if roi_polygon and distance_outside(*det.bottom_center, roi_polygon) > 0.02 * frame.shape[0]:
                 continue
             detections.append(det)
 

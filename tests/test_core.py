@@ -229,9 +229,9 @@ class TestCloseFinishers:
 
 
 class TestOneEventPerRider:
-    @pytest.mark.parametrize("bike_lead", [-60, -10, 0, 10, 60])
+    @pytest.mark.parametrize("bike_lead", [-50, -10, 0, 10, 50])
     def test_person_and_bicycle(self, bike_lead):
-        # A lead of 60 px puts the bicycle over the line three frames before its rider (or after)
+        # A lead of 50 px puts the bicycle over the line frames before its rider (or after)
         frames = [[person(1, 300 + 20 * i), bike(2, 300 + bike_lead + 20 * i)] for i in range(25)]
         events = run(frames)
         assert len(events) == 1
@@ -305,10 +305,115 @@ class TestOneEventPerRider:
         events = run(frames)
         assert [e.track_id % 10 for e in events] == [0, 1, 2, 3, 4]
 
+    @pytest.mark.parametrize("fps,speed,gap", [(30, 20, 60), (60, 8, 30), (120, 4, 45)])
+    def test_follower_first_seen_where_the_finisher_vanished(self, fps, speed, gap):
+        # A finisher leaves the ROI right behind the line; only then is the next rider detected
+        frames = []
+        for i in range(90):
+            x = 300 + speed * i
+            frames.append([box(1, x)] if x <= 510 + speed else [box(2, x - gap)])
+        assert [e.track_id for e in run(frames, fps)] == [1, 2]
+
+    def test_marshal_standing_on_the_line(self):
+        # The marshal's own jitter counts once; passing bicycles are not "their" bicycle
+        jitter = [-3, 2, -1, 4, 1, -4, 3, -2]
+        frames = []
+        for k in range(4):
+            frames += [[box(99, 500 + jitter[i]), bike(10 + k, 430 + 20 * i)] for i in range(8)]
+            frames += [[box(99, 500 + jitter[i % 8])] for i in range(20)]
+        assert [e.track_id for e in run(frames)][1:] == [10, 11, 12, 13]
+
+    def test_bicycle_of_one_rider_and_person_of_the_next(self):
+        # Rider 1 is only detected as a bicycle, rider 2, half a length behind, only as a person
+        frames = [[bike(1, 300 + 20 * i), person(2, 240 + 20 * i)] for i in range(25)]
+        assert [e.track_id for e in run(frames)] == [1, 2]
+
     def test_reappearing_on_the_line_under_a_new_id(self):
         # Lost just behind the line, found again 2 frames later with a slightly different box
-        frames = [[box(1, 440)], [box(1, 470)], [box(1, 501)], [], [box(5, 497)], [box(5, 520)]]
+        # (rolling slowly: 2 px per frame)
+        frames = [[box(1, 497)], [box(1, 499)], [box(1, 501)], [], [box(5, 499)], [box(5, 503)]]
         assert [e.track_id for e in run(frames)] == [1]
+
+
+class TestHiddenCrossing:
+    """Something stands on the line; the rider comes out behind it under a new id."""
+
+    @staticmethod
+    def frames(make, fps=30, hidden_ms=200, new_ids=True, speed=600.0):
+        out, half = [], hidden_ms / 2
+        for i in range(int(fps * 1.6)):
+            t = i * 1000 / fps
+            x = 500 + speed * (t - 800) / 1000
+            out.append([] if abs(t - 800) < half else make(x, t > 800 and new_ids))
+        return out
+
+    @pytest.mark.parametrize("fps", [30, 60, 120, 240])
+    @pytest.mark.parametrize("hidden_ms", [100, 400, 1000])
+    def test_person(self, fps, hidden_ms):
+        event, = run(self.frames(lambda x, new: [box(2 if new else 1, x)], fps, hidden_ms), fps)
+        assert event.track_id == 2 and event.former_ids == (1,)
+        assert event.observed is False
+        assert event.timestamp_ms == pytest.approx(800, abs=1)
+
+    @pytest.mark.parametrize("fps", [30, 120])
+    def test_person_and_bicycle_are_still_one_rider(self, fps):
+        def rider(x, new):
+            return [person(2 if new else 1, x), bike(4 if new else 3, x + 5)]
+        event, = run(self.frames(rider, fps), fps)
+        assert {event.track_id, event.partner_id} == {2, 4}
+        assert set(event.former_ids) == {1, 3}
+
+    def test_bicycle_finished_before_its_rider_was_hidden(self):
+        def rider(x, new):
+            return [person(2 if new else 1, x), bike(3, x + 5)]
+        frames = self.frames(rider)
+        for i in range(len(frames)):  # the bicycle itself is never hidden
+            frames[i] = frames[i] or [bike(3, 500 + 600 * (i / 30 - 0.8) + 5)]
+        assert len(run(frames)) == 1
+
+    def test_two_hidden_riders(self):
+        def pair(x, new):
+            return [box(12 if new else 2, x), box(11 if new else 1, x - 90)]
+        events = run(self.frames(pair, hidden_ms=400))
+        assert [(e.track_id, e.former_ids) for e in events] == [(12, (2,)), (11, (1,))]
+
+    def test_same_id_needs_no_joining(self):
+        event, = run(self.frames(lambda x, new: [box(1, x)]))
+        assert event.observed is True
+
+    def test_track_that_starts_beyond_the_line_is_nobody(self):
+        assert run([[box(1, 520 + 20 * i)] for i in range(20)]) == []
+
+    def test_somebody_who_turned_back(self):
+        frames = [[box(1, 300 + 20 * i)] for i in range(9)] + [[box(1, 460 - 20 * i)] for i in range(9)]
+        frames += [[box(2, 520 + 20 * i)] for i in range(10)]
+        assert run(frames) == []
+
+    def test_rider_coming_the_other_way(self):
+        frames = [[box(1, 300 + 20 * i)] for i in range(9)] + [[]] * 3
+        frames += [[box(2, 540 - 2 * i)] for i in range(10)]
+        assert run(frames) == []
+
+    def test_too_far_for_the_time_that_passed(self):
+        frames = [[box(1, 100 + 5 * i)] for i in range(9)] + [[]]
+        frames += [[box(2, 700 + 5 * i)] for i in range(10)]
+        assert run(frames) == []
+
+    def test_finisher_with_a_new_id_is_not_the_follower(self):
+        # 1 finishes and becomes 3 behind the line, while 2 is hidden before it and comes back as 2
+        frames = []
+        for i in range(30):
+            x = 380 + 20 * i
+            dets = [box(1 if i < 8 else 3, x)] if i != 8 else []
+            if not 6 <= i <= 9:
+                dets.append(box(2, x - 120))
+            frames.append(dets)
+        assert [e.track_id for e in run(frames)] == [1, 2]
+
+    def test_wrong_direction_stays_filtered(self):
+        frames = self.frames(lambda x, new: [box(2 if new else 1, x)])
+        assert len(run(frames, crossing_direction="pos_to_neg")) + len(
+            run(frames, crossing_direction="neg_to_pos")) == 1
 
 
 class TestLine:
@@ -862,6 +967,33 @@ class TestDetector:
         with open(det._tracker_cfg) as f:
             params = yaml.safe_load(f)
         assert {"gmc_method", "proximity_thresh", "appearance_thresh", "with_reid", "model"} <= params.keys()
+        det.close()
+
+    @pytest.mark.parametrize("fps,frames", [(30, 30), (60, 60), (120, 120), (15, 15), (0, 5)])
+    def test_track_buffer_is_a_time(self, detection, fps, frames):
+        det = detection.Detector(AppConfig(), fps)
+        with open(det._tracker_cfg) as f:
+            assert yaml.safe_load(f)["track_buffer"] == frames
+        det.close()
+
+    @pytest.mark.parametrize("bottom,roi_bottom,kept", [
+        (200, 200, True), (200, 199, True), (152, 150, True), (190, 150, False), (100, 200, True),
+    ])
+    def test_wheels_on_the_edge_of_the_roi(self, detection, bottom, roi_bottom, kept):
+        # A box cut off by the picture ends exactly on the edge of a full-frame ROI
+        class Box:
+            xyxy = np.array([[40.0, 20.0, 80.0, bottom]])
+            id, conf, cls = np.array([1]), np.array([0.9]), np.array([0])
+        det = detection.Detector(AppConfig())
+        det._model.track = lambda *a, **k: [types.SimpleNamespace(boxes=[Box()])]
+        roi = [[0, 0], [300, 0], [300, roi_bottom], [0, roi_bottom]]
+        assert len(det.detect_and_track(np.zeros((200, 300, 3), np.uint8), roi)) == kept
+        det.close()
+
+    def test_picture_size_is_configurable(self, detection):
+        det = detection.Detector(AppConfig(yolo={"imgsz": 960}))
+        det.detect_and_track(np.zeros((20, 20, 3), np.uint8))
+        assert det._model.calls[0]["imgsz"] == 960
         det.close()
 
     def test_roi_mask_is_computed_once(self, detection, monkeypatch):

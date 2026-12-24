@@ -55,6 +55,9 @@ class YoloConfig(BaseModel):
     model: str = "yolov8n.pt"
     confidence: float = Field(0.40, ge=0, le=1)
     iou: float = Field(0.45, ge=0, le=1)
+    # Longer side of the picture YOLO sees.  Larger finds more riders that partly hide
+    # each other and takes longer.  Rounded up to a multiple of 32.
+    imgsz: int = Field(640, ge=160, le=2560)
     # COCO class IDs: 0=person, 1=bicycle.  Include both so the bicycle bbox
     # bottom-center (front-wheel proxy) can be used as the crossing point.
     classes: list[int] = Field(default_factory=lambda: [0, 1])
@@ -68,6 +71,7 @@ class TrackerConfig(BaseModel):
     track_high_thresh: float = 0.4
     track_low_thresh: float = 0.1
     new_track_thresh: float = 0.4
+    # How long a hidden rider keeps their track, in frames at 30 fps (30 = 1 s at any rate)
     track_buffer: int = Field(30, ge=1)
     match_thresh: float = 0.8
 
