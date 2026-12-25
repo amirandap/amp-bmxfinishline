@@ -24,8 +24,8 @@ services:
     volumes:
       - ./data:/app/data
       - ./config.yaml:/app/config.yaml:ro
-      # Starts with yolov8n and the EasyOCR models from the image. To keep another YOLO
-      # model here, use its full path in yolo.model: /models/weights/yolov8s.pt
+      # Starts with yolox_s and the EasyOCR models from the image. Another yolo.model is
+      # downloaded to this volume once.
       - models:/models
 
 volumes:

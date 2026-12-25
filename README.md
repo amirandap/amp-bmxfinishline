@@ -10,7 +10,8 @@ No chips, no mats, no cloud. It runs on your laptop.
 [![CI](https://github.com/amirandap/amp-bmxfinishline/actions/workflows/ci.yml/badge.svg)](https://github.com/amirandap/amp-bmxfinishline/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white)
-![YOLO](https://img.shields.io/badge/detection-YOLOv8-111F68)
+![YOLO](https://img.shields.io/badge/detection-YOLOX-111F68)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 ![Docker](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)
 
 [Quick start](#-quick-start) · [Race day](#-race-day-in-six-steps) · [How it works](#-how-it-works) · [Accuracy](#-accuracy-and-limits) · [API](#-api) · [Development](#-development)
@@ -79,9 +80,11 @@ Then open `http://<your-laptop's-IP>:8000` on the same Wi-Fi.
 
 ```bash
 make setup TORCH_INDEX=https://download.pytorch.org/whl/cu132
+.venv/bin/pip uninstall -y onnxruntime
+.venv/bin/pip install onnxruntime-gpu
 ```
 
-Pick the index that matches your driver at [pytorch.org](https://pytorch.org/get-started/locally/). CUDA builds haven't been tested in this project yet.
+The first line speeds up plate reading, the other two rider detection. Pick the index that matches your driver at [pytorch.org](https://pytorch.org/get-started/locally/). CUDA builds haven't been tested in this project yet.
 
 </details>
 
@@ -132,7 +135,7 @@ These matter more than any setting:
 
 ```mermaid
 flowchart LR
-    V["🎥 Video file<br/>or live stream"] --> D["Detect and track<br/><i>YOLOv8 + ByteTrack</i>"]
+    V["🎥 Video file<br/>or live stream"] --> D["Detect and track<br/><i>YOLOX, ByteTrack method</i>"]
     D --> C["Crossing<br/><i>time between frames</i>"]
     C -->|rider and time, at once| DB[("SQLite or<br/>PostgreSQL")]
     C --> O["Read the plate<br/><i>EasyOCR, frames vote</i>"]
@@ -152,15 +155,16 @@ flowchart LR
 > [!IMPORTANT]
 > This has been tested on **synthetic clips only**, not yet on real race footage. Check the results against your video before you publish them.
 
-| Test (YOLOv8n and EasyOCR, 4 CPU cores) | Riders found | Order | Plates |
+| Test (YOLOX-s and EasyOCR, 4 CPU cores) | Riders found | Order | Plates |
 |---|:-:|:-:|:-:|
 | Demo clip, two riders 150 ms apart in different lanes | 4 of 4 | ✅ | 4 of 4 |
-| Side-on cyclists, about 0.6 s apart | 4 of 4 | ✅ | 4 of 4 |
-| Side-on pairs, 100–250 ms apart, one half hidden | **7 of 8** | – | – |
+| Two clips of side-on cyclists, 0.2–1 s apart | 8 of 8 | ✅ | 7 of 8, the other sent to review |
+| Four side-on pairs, 100–250 ms apart, one half hidden | **4 of 8** | – | – |
 
-- **Hidden riders can be missed.** Seen from the side, two riders 100–200 ms apart can still be counted as one, without a warning. Film from a higher angle, try a larger model, and use **Add a rider** when someone is missing.
-- **Live video needs power.** Those 4 CPU cores can't keep up with 30 fps, so use a GPU or a lower frame rate. The page shows how many seconds it is behind. **Stop** still checks what was received, for up to a minute. Video waiting to be checked can take over 1 GB of memory.
-- **Uploaded files just take longer.** The 5.5 s demo clip took about 20 s.
+- **Hidden riders are missed.** Seen from the side, two riders less than about 250 ms apart often count as one, without a warning. A larger model didn't help. Film from a higher angle, and use **Add a rider** when someone is missing.
+- **Plates have to be visible.** A number that is half covered can be read as a part of itself. Few readings go to review, but look over the approved ones too.
+- **Live video needs power.** Detection takes about 65 ms per frame on those 4 CPU cores, about 15 fps before any plate is read. Use a GPU or a lower frame rate. The page shows how many seconds it is behind. **Stop** still checks what was received, for up to a minute. Video waiting to be checked can take over 1 GB of memory.
+- **Uploaded files just take longer.** The 5.5 s demo clip took about 20–25 s.
 - **Not for official results on its own.** It isn't certified timing equipment.
 
 ## ⚙️ Configuration
@@ -171,8 +175,8 @@ Defaults are in [`config.yaml`](config.yaml), with comments. To override one, co
 |---|---|---|
 | `crossing.crossing_point` | `bottom_center` | Filming from the side. Use `front_right` if riders move left to right, `front_left` if right to left: it times the front wheel. |
 | `crossing.crossing_direction` | `any` | People also walk back across the line. |
-| `yolo.model` | `yolov8n.pt` | Riders are missed. `yolov8s.pt` or `rtdetr-l.pt` are slower and more accurate. |
-| `yolo.imgsz` | `960` | Uploads are too slow (`640` found 5 of the 8 riders in the last test above). `1280` was slower and no better. |
+| `yolo.model` | `yolox_s` | Live video falls behind (`yolox_tiny` is about twice as fast), or you have a GPU to spare (`yolox_m`, `yolox_l`, `yolox_x`). |
+| `yolo.imgsz` | `640` | Riders are small in the picture. `960` takes twice as long, and in our tests it counted some close-up riders twice. |
 | `yolo.live_imgsz` | `640` | Live video, and your GPU can keep up with more. |
 | `yolo.device` | automatic | You want to force `cpu` or `cuda:0`. |
 | `ocr.max_digits` | `3` | Your plates have more digits. Longer numbers are suggested, but always sent to review. |
@@ -254,6 +258,7 @@ app/
 migrations/      database schema, applied on startup
 scripts/         demo clip, OCR debugging
 tests/
+LICENSE, NOTICE, THIRD_PARTY_NOTICES.md
 demo.html        standalone in-browser demo; needs `make onnx` for the bike filter
 ```
 
@@ -261,4 +266,6 @@ After changing a table, create a migration with `.venv/bin/alembic revision --au
 
 ## 📄 License
 
-This repository has no license file yet, so all rights are reserved by its owner. The detector it uses, [Ultralytics YOLO](https://github.com/ultralytics/ultralytics), is AGPL-3.0 or commercially licensed; check its terms before you distribute this or offer it as a service.
+[Apache License 2.0](LICENSE). You may use, change and sell it, also as part of a closed product, as long as you keep the license and the [notice](NOTICE).
+
+Rider detection uses [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX), which is Apache-2.0 as well. The other components and their licenses are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). To take part, see [CONTRIBUTING.md](CONTRIBUTING.md); for security problems, see [SECURITY.md](SECURITY.md).

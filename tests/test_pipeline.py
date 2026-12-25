@@ -134,9 +134,6 @@ class World:
                 world.detected = getattr(world, "detected", -1) + 1
                 return world.source.detections(world.detected)
 
-            def close(self):
-                pass
-
         def create_source(input_type, path, **kwargs):
             world.source_args = kwargs
             return world.source
@@ -267,9 +264,6 @@ def test_real_video_file(world, tmp_path, monkeypatch):
             if len(xs) < 50:
                 return []
             return [Detection(1, xs.min(), ys.min(), xs.max(), ys.max(), 0.9, 0)]
-
-        def close(self):
-            pass
 
     monkeypatch.undo()
     monkeypatch.setitem(sys.modules, "app.core.detection", types.SimpleNamespace(Detector=GreenDetector))

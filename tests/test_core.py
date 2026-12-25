@@ -12,7 +12,6 @@ import types
 import cv2
 import numpy as np
 import pytest
-import yaml
 
 from app.config import AppConfig, OcrConfig, RtmpConfig
 from app.core import ingest, ocr
@@ -754,10 +753,16 @@ class TestExtractBib:
         assert result.bib == bib and not self.approved(result)
         assert {c["bib"] for c in result.candidates} == {"123", "1234"}
 
-    @pytest.mark.parametrize("read_before_stop,approved", [(1, False), (2, True)])
+    @pytest.mark.parametrize("read_before_stop,approved", [(2, False), (3, True)])
     def test_interrupted_after_a_few_frames(self, engine, read_before_stop, approved):
         result = self.read(engine, [["42"]] * 6, should_stop=lambda: len(engine.images) >= read_before_stop)
         assert result.bib == "42" and self.approved(result) is approved
+
+    @pytest.mark.parametrize("agreeing,approved", [(2, False), (3, True)])
+    def test_number_seen_in_few_of_many_frames(self, engine, agreeing, approved):
+        """A 17 half behind another rider: nothing in most frames, a clear "1" in some."""
+        result = self.read(engine, [["1"]] * agreeing + [[]] * 6)
+        assert result.bib == "1" and self.approved(result) is approved
 
     def test_time_limit(self, engine, monkeypatch):
         clock = iter(range(0, 1000, 2))
@@ -1108,73 +1113,49 @@ class TestRtmpSource:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Detection (ultralytics replaced by a stub)
+# Detection (the network replaced by a stub)
 # ═══════════════════════════════════════════════════════════════════
 
 @pytest.fixture
 def detection(monkeypatch):
-    class YOLO:
-        def __init__(self, model):
+    class Yolox:
+        device = "cpu"
+        found = np.empty((0, 6))
+
+        def __init__(self, weights, device):
             self.calls = []
 
-        def to(self, device):
-            pass
+        def detect(self, image, size, classes, confidence, iou):
+            self.calls.append({"size": size, "confidence": confidence})
+            return self.found
 
-        def track(self, frame, **kwargs):
-            self.calls.append(kwargs)
-            return []
-
-    monkeypatch.setitem(sys.modules, "ultralytics", types.SimpleNamespace(YOLO=YOLO))
-    monkeypatch.delitem(sys.modules, "app.core.detection", raising=False)
     import app.core.detection as module
-    yield module
-    sys.modules.pop("app.core.detection", None)
+    monkeypatch.setattr(module, "Yolox", Yolox)
+    monkeypatch.setattr(module, "find_weights", lambda model, folder: "x.onnx")
+    return module
 
 
 class TestDetector:
-    def test_tracker_file(self, detection):
-        det = detection.Detector(AppConfig())
-        with open(det._tracker_cfg) as f:
-            params = yaml.safe_load(f)
-        assert params["fuse_score"] is True
-        det.close()
-        assert not os.path.exists(det._tracker_cfg)
-
-    def test_botsort_has_its_own_keys(self, detection):
-        det = detection.Detector(AppConfig(tracker={"type": "botsort"}))
-        with open(det._tracker_cfg) as f:
-            params = yaml.safe_load(f)
-        assert {"gmc_method", "proximity_thresh", "appearance_thresh", "with_reid", "model"} <= params.keys()
-        det.close()
-
     @pytest.mark.parametrize("fps,frames", [(30, 30), (60, 60), (120, 120), (15, 15), (0, 5)])
     def test_track_buffer_is_a_time(self, detection, fps, frames):
-        det = detection.Detector(AppConfig(), fps)
-        with open(det._tracker_cfg) as f:
-            assert yaml.safe_load(f)["track_buffer"] == frames
-        det.close()
+        assert detection.Detector(AppConfig(), fps)._tracker._buffer == frames
 
     @pytest.mark.parametrize("bottom,roi_bottom,kept", [
         (200, 200, True), (200, 199, True), (152, 150, True), (190, 150, False), (100, 200, True),
     ])
     def test_wheels_on_the_edge_of_the_roi(self, detection, bottom, roi_bottom, kept):
         # A box cut off by the picture ends exactly on the edge of a full-frame ROI
-        class Box:
-            xyxy = np.array([[40.0, 20.0, 80.0, bottom]])
-            id, conf, cls = np.array([1]), np.array([0.9]), np.array([0])
         det = detection.Detector(AppConfig())
-        det._model.track = lambda *a, **k: [types.SimpleNamespace(boxes=[Box()])]
+        det._model.found = np.array([[40.0, 20.0, 80.0, bottom, 0.9, 0]])
         roi = [[0, 0], [300, 0], [300, roi_bottom], [0, roi_bottom]]
         assert len(det.detect_and_track(np.zeros((200, 300, 3), np.uint8), roi)) == kept
-        det.close()
 
     def test_picture_size_is_configurable(self, detection):
         cfg = AppConfig(yolo={"imgsz": 1280, "live_imgsz": 320})
         for live, size in ((False, 1280), (True, 320)):
             det = detection.Detector(cfg, live=live)
             det.detect_and_track(np.zeros((20, 20, 3), np.uint8))
-            assert det._model.calls[0]["imgsz"] == size
-            det.close()
+            assert det._model.calls[0]["size"] == size
 
     def test_roi_mask_is_computed_once(self, detection, monkeypatch):
         calls = []
@@ -1187,15 +1168,11 @@ class TestDetector:
         assert len(calls) == 1
         det.detect_and_track(np.zeros((30, 20, 3), np.uint8), roi)
         assert len(calls) == 2
-        det.close()
 
     def test_every_accepted_detection_can_start_a_track(self, detection):
         # yolo.confidence 0.40 used to be undone by a tracker that needed 0.60
         cfg = AppConfig()
         det = detection.Detector(cfg)
-        with open(det._tracker_cfg) as f:
-            params = yaml.safe_load(f)
-        assert params["new_track_thresh"] == cfg.yolo.confidence >= params["track_high_thresh"]
+        assert det._tracker._new == cfg.yolo.confidence >= det._tracker._high
         det.detect_and_track(np.zeros((20, 20, 3), np.uint8))
-        assert det._model.calls[0]["conf"] == params["track_low_thresh"]
-        det.close()
+        assert det._model.calls[0]["confidence"] == det._tracker._low

@@ -341,7 +341,7 @@ class ProcessingPipeline:
             stream_args["defaults"] = cfg.rtmp
 
         source = create_source(input_type, input_path, **stream_args)
-        detector = recorder = None
+        recorder = None
         try:
             with self._lock:
                 self._source = source
@@ -420,8 +420,6 @@ class ProcessingPipeline:
                 self._check_complete(last_ms - first_ms + 1000.0 / source.fps, source.duration_ms)
         finally:
             source.release()
-            if detector is not None:
-                detector.close()
             if recorder is not None:
                 recorder.finish()
 

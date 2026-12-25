@@ -30,13 +30,13 @@ BODY_BANDS = {"chest": (0.10, 0.55), "belly": (0.35, 0.75), "full": (0.0, 1.0)}
 
 
 def find_riders(model, image, confidence: float) -> list[Detection]:
-    boxes = model(image, conf=confidence, classes=[0], verbose=False)[0].boxes
-    riders = []
-    for i, box in enumerate(boxes):
-        x1, y1, x2, y2 = box.xyxy[0].tolist()
-        if y2 - y1 >= MIN_PERSON_HEIGHT:
-            riders.append(Detection(i, x1, y1, x2, y2, float(box.conf[0]), int(box.cls[0])))
-    return riders
+    yolo = get_config().yolo
+    found = model.detect(image, yolo.imgsz, [0], confidence, yolo.iou).tolist()
+    return [
+        Detection(i, x1, y1, x2, y2, score, int(kind))
+        for i, (x1, y1, x2, y2, score, kind) in enumerate(found)
+        if y2 - y1 >= MIN_PERSON_HEIGHT
+    ]
 
 
 def print_raw_readings(engine, label: str, crop, out_path: Path) -> None:
@@ -52,7 +52,7 @@ def main() -> None:
     parser.add_argument("images", nargs="+", type=Path, help="image files")
     parser.add_argument("--engine", choices=["easyocr", "paddleocr", "tesseract"],
                         help="default: ocr.engine in the config")
-    parser.add_argument("--model", help="YOLO weights (default: yolo.model in the config)")
+    parser.add_argument("--model", help="YOLOX model name or .onnx file (default: yolo.model in the config)")
     parser.add_argument("--confidence", type=float, default=0.25, help="detection threshold (default: 0.25)")
     parser.add_argument("--no-yolo", action="store_true", help="skip detection and treat each image as one rider")
     parser.add_argument("--out", type=Path, default=Path("data/outputs/debug_ocr"))
@@ -65,9 +65,10 @@ def main() -> None:
 
     model = None
     if not args.no_yolo:
-        from ultralytics import YOLO
+        from app.core.yolox import Yolox, find_weights
 
-        model = YOLO(args.model or config.yolo.model)
+        weights = find_weights(args.model or config.yolo.model, config.yolo.weights_dir)
+        model = Yolox(weights, config.yolo.device)
 
     unreadable = 0
     for path in args.images:

@@ -25,25 +25,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    YOLO_CONFIG_DIR=/models \
-    YOLO_AUTOINSTALL=false \
+    FINISHLINE_YOLO_WEIGHTS_DIR=/models/weights \
     EASYOCR_MODULE_PATH=/models/easyocr
 
 RUN pip install torch torchvision --index-url "$TORCH_INDEX"
 
-# The last two commands leave a single, headless cv2; requirements/ml.txt explains why.
 COPY requirements.txt ./
 COPY requirements/ requirements/
-RUN pip install -r requirements.txt -r requirements/postgres.txt \
-    && pip uninstall -y opencv-python \
-    && pip install --force-reinstall --no-deps opencv-python-headless
+RUN pip install -r requirements.txt -r requirements/postgres.txt
 
 # Bake in the default models so the first race works without internet. a+rwX lets
 # `docker run --user` / compose APP_UID use the folder too.
+COPY app/core/yolox.py /tmp/yolox.py
 RUN mkdir -p /models/weights /models/easyocr \
-    && cd /models/weights \
-    && yolo settings weights_dir=/models/weights sync=False \
-    && python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')" \
+    && python -c "import sys; sys.path.insert(0, '/tmp'); import yolox; yolox.find_weights('yolox_s', '/models/weights')" \
     && python -c "import easyocr; easyocr.Reader(['en'], gpu=False, verbose=False)" \
     && chmod -R a+rwX /models
 

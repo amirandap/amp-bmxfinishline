@@ -8,6 +8,9 @@
 !alembic.ini
 !config.yaml
 !demo.html
+!LICENSE
+!NOTICE
+!THIRD_PARTY_NOTICES.md
 
 **/__pycache__
 **/*.py[cod]

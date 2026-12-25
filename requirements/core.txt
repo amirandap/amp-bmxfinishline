@@ -8,3 +8,8 @@ pyyaml>=6.0
 python-multipart>=0.0.9
 numpy>=1.26
 opencv-python-headless>=4.9
+# Rider detection (YOLOX) and tracking. For an NVIDIA GPU, replace onnxruntime with
+# onnxruntime-gpu.
+onnx>=1.16
+onnxruntime>=1.18
+scipy>=1.11

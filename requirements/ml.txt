@@ -1,19 +1,9 @@
-# Rider detection, tracking and bib OCR (several hundred MB: both need torch).
+# Bib OCR (several hundred MB: it needs torch).
 #
 # On Linux, PyPI's torch is the CUDA build (several GB). For a CPU-only machine install
 # torch first, as `make setup` and the Dockerfile do:
 #   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 #
-# ultralytics depends on opencv-python and easyocr on opencv-python-headless. Both unpack
-# into the same cv2/ folder, and pip cannot override either. We want the headless one (no
-# X11/GL libraries needed), so after installing, repair the folder:
-#   pip uninstall -y opencv-python
-#   pip install --force-reinstall --no-deps opencv-python-headless
-# `make setup` and the Dockerfile do this too. `pip check` then reports opencv-python as
-# missing; that is expected.
-ultralytics>=8.3
-# ByteTrack / BoT-SORT matching. ultralytics imports it but does not declare it.
-lap>=0.5.12
 # Default OCR engine. For Tesseract instead: `pip install pytesseract` plus the system
 # `tesseract-ocr` package, then set ocr.engine to "tesseract".
 easyocr>=1.7.1

@@ -1,4 +1,4 @@
-# PaddleOCR brings opencv-contrib-python, a third package that writes to cv2/. If cv2 stops
-# importing, uninstall all three and reinstall opencv-python-headless as in ml.txt.
+# PaddleOCR brings opencv-contrib-python, which unpacks into the same cv2/ folder as our
+# opencv-python-headless. If cv2 stops importing, uninstall both and reinstall the headless one.
 paddleocr>=2.7
 paddlepaddle>=2.6

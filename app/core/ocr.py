@@ -404,7 +404,8 @@ def _with_suggestions(result: OcrResult, guesses: list[tuple[str, float]], top_n
 
 # ── Main entry point ────────────────────────────────────────────────
 
-# Frames that have to read the same number before the rest is skipped
+# Frames that have to read the same number before the rest is skipped and the number is
+# trusted.  A plate half covered by another rider can read as "1" for 17 in a few frames.
 _AGREEING_FRAMES = 3
 
 
@@ -530,8 +531,8 @@ def read_bib(
 
     result = _with_suggestions(fuse_readings(readings), guesses)
     if result.bib is not None:
-        # One view is enough only if there was no other, not if the others weren't read
-        needed = 2 if interrupted else min(2, len(views.crops))
+        # Fewer views are enough only if there were no others, not if those weren't read
+        needed = _AGREEING_FRAMES if interrupted else min(_AGREEING_FRAMES, len(views.crops))
         result.corroborated = len(seen_in.get(result.bib, ())) >= needed
         result.crop = best_view[result.bib][1]
     elif views.crops:

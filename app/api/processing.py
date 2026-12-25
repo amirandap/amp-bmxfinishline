@@ -89,8 +89,8 @@ def _replace_previous_run(db: Session, race_id: str) -> None:
 
 def _check_can_run(input_type: str, source: str) -> None:
     """Refuse at once what the run could only report later."""
-    if find_spec("ultralytics") is None:
-        raise HTTPException(503, "The rider detector (ultralytics) isn't installed, so nothing was deleted")
+    if find_spec("onnxruntime") is None:
+        raise HTTPException(503, "The rider detector (onnxruntime) isn't installed, so nothing was deleted")
     if input_type == "file" and extract_frame(source) is None:
         raise HTTPException(422, "Could not read this video, so nothing was deleted")
 

@@ -24,9 +24,6 @@ $(VENV)/.ready: pyproject.toml requirements/core.txt requirements/ml.txt require
 	$(PYTHON) -m venv $(VENV)
 	$(BIN)/pip install torch torchvision --index-url $(TORCH_INDEX)
 	$(BIN)/pip install -e '.[dev]'
-	# Leave a single, headless cv2; requirements/ml.txt explains why
-	$(BIN)/pip uninstall -y opencv-python
-	$(BIN)/pip install --force-reinstall --no-deps opencv-python-headless
 	touch $@
 
 $(UI)/node_modules: $(UI)/package-lock.json
@@ -55,9 +52,8 @@ lint: $(VENV)/.ready ## Check the Python code with ruff
 demo: $(VENV)/.ready ## Make a sample race clip in data/demo_race.mp4
 	$(BIN)/python scripts/make_demo_clip.py
 
-onnx: $(VENV)/.ready ## Export yolov8n.onnx for demo.html
-	$(BIN)/pip install onnx onnxslim onnxruntime
-	$(BIN)/yolo export model=yolov8n.pt format=onnx imgsz=640 opset=17
+onnx: $(VENV)/.ready ## Download yolox_tiny.onnx for demo.html
+	$(BIN)/python -c 'from app.core.yolox import find_weights; print(find_weights("yolox_tiny", "."))'
 
 docker: ## Build and run in Docker with SQLite
 	docker compose up --build

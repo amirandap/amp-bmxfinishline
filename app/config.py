@@ -49,16 +49,16 @@ class DatabaseConfig(BaseModel):
 
 
 class YoloConfig(BaseModel):
-    # Recommended upgrade: swap to "rtdetr-l.pt" (RT-DETRv2 via ultralytics)
-    # for better accuracy at similar speed.  No code changes needed – just a
-    # config swap.  Full transformer variant: "rtdetr-x.pt".
-    model: str = "yolov8n.pt"
+    # yolox_tiny, yolox_s, yolox_m, yolox_l, yolox_x (small and fast to large and
+    # accurate), or the path of a YOLOX .onnx file
+    model: str = "yolox_s"
+    weights_dir: str = "data/models"  # where the named ones are downloaded to
     confidence: float = Field(0.40, ge=0, le=1)
     iou: float = Field(0.45, ge=0, le=1)
-    # Longer side of the picture YOLO sees.  Larger finds more riders that partly hide
-    # each other and takes longer.  Rounded up to a multiple of 32.  A live stream has
-    # to keep up, so it has a setting of its own.
-    imgsz: int = Field(960, ge=160, le=2560)
+    # Longer side of the picture YOLOX sees, rounded up to a multiple of 32.  Larger finds
+    # smaller riders and takes longer.  A live stream has to keep up, so it has a setting
+    # of its own.
+    imgsz: int = Field(640, ge=160, le=2560)
     live_imgsz: int = Field(640, ge=160, le=2560)
     # COCO class IDs: 0=person, 1=bicycle.  Include both so the bicycle bbox
     # bottom-center (front-wheel proxy) can be used as the crossing point.
@@ -67,7 +67,6 @@ class YoloConfig(BaseModel):
 
 
 class TrackerConfig(BaseModel):
-    type: Literal["bytetrack", "botsort"] = "bytetrack"
     # Not above yolo.confidence: a rider detected at 0.5 would never get a track,
     # and so never finish, if starting one took 0.6.
     track_high_thresh: float = 0.4
@@ -183,7 +182,7 @@ def _parse_env_value(val: str, annotation: Any) -> Any:
 def _env_overrides() -> dict[str, Any]:
     """Read FINISHLINE_<SECTION>_<FIELD> env vars and map them to nested dict keys.
 
-    Example: FINISHLINE_YOLO_MODEL=yolov8s.pt  →  {"yolo": {"model": "yolov8s.pt"}}
+    Example: FINISHLINE_YOLO_MODEL=yolox_m  →  {"yolo": {"model": "yolox_m"}}
 
     Variables whose section isn't a config section (FINISHLINE_CONFIG,
     FINISHLINE_CORS_ORIGINS) belong to other parts of the app and are skipped.

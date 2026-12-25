@@ -73,6 +73,8 @@ jobs:
           tags: finishline
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Check the licenses of the installed packages
+        run: docker run --rm finishline python scripts/check_licenses.py
       - name: Set the owner of ./data
         run: printf 'APP_UID=%s\nAPP_GID=%s\n' "$(id -u)" "$(id -g)" > .env
       # --wait fails unless every healthcheck passes, which includes the migrations

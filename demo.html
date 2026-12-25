@@ -438,12 +438,12 @@ const state = {
   entries: [],
   ocrWorker: null,
   ocrReady: false,
-  // ── YOLOv8n / bike filter ──────────────────────────────────
+  // ── YOLOX / bike filter ────────────────────────────────────
   ortSession: null,        // onnxruntime-web InferenceSession
   modelReady: false,
-  modelFailed: false,      // no yolov8n.onnx: motion-only detection
+  modelFailed: false,      // no yolox_tiny.onnx: motion-only detection
   bikeFilter: true,        // only fire if a bike/person is on the line
-  lastDetections: [],      // most recent YOLOv8 predictions
+  lastDetections: [],      // most recent YOLOX predictions
   detLoopId: null,         // setInterval handle for background inference
   // ── Best-frame burst capture ────────────────────────────────
   frameBuffer: [],         // rolling buffer of last N pre-crossing crops
@@ -485,23 +485,24 @@ const ocrStatus    = document.getElementById('ocr-status');
   }
 })();
 
-// ── YOLOv8n ONNX model loading ────────────────────────────────────
-// ~12 MB, not part of the repo. Create it next to this file with:
-//   pip install ultralytics && yolo export model=yolov8n.pt format=onnx
+// ── YOLOX model loading ──────────────────────────────────────────
+// YOLOX by Megvii, Apache License 2.0. ~20 MB, not part of the repo. Download it next to
+// this file with `make onnx`, or from
+//   https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx
 // and open the page over http (e.g. `python -m http.server`): browsers don't let a
 // page opened as file:// load the model.
-const YOLO_MODEL_URL = 'yolov8n.onnx';  // served from the same directory as this file
+const YOLO_MODEL_URL = 'yolox_tiny.onnx';  // served from the same directory as this file
 
 // Without the model the bike filter can't work. Say so, and make clear that any
 // motion on the line now counts, instead of showing "loading" for ever.
 function modelUnavailable(err) {
-  console.warn('YOLOv8n not loaded, falling back to motion only:', err);
+  console.warn('YOLOX not loaded, falling back to motion only:', err);
   state.modelFailed = true;
   state.bikeFilter = false;
   const btn = document.getElementById('btn-bike-filter');
   btn.classList.remove('active');
   btn.disabled = true;
-  btn.title = 'Needs yolov8n.onnx next to this page';
+  btn.title = 'Needs yolox_tiny.onnx next to this page';
   const el = document.getElementById('model-status');
   el.className = 'error';
   el.textContent = 'no model: any motion on the line counts';
@@ -510,7 +511,7 @@ function modelUnavailable(err) {
     : (location.protocol === 'file:'
         ? 'Browsers cannot load the model for a page opened as a file. Run "python -m http.server" in this folder and open http://localhost:8000/demo.html. '
         : '')
-      + 'The bike filter needs yolov8n.onnx next to demo.html. Create it with: yolo export model=yolov8n.pt format=onnx';
+      + 'The bike filter needs yolox_tiny.onnx next to demo.html. Get it with: make onnx';
   const notice = document.getElementById('model-notice');
   notice.textContent = `Bike filter off. ${why}`;
   notice.hidden = false;
@@ -525,12 +526,12 @@ function modelUnavailable(err) {
       'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
     el.textContent = 'model: downloading…';
     state.ortSession = await ort.InferenceSession.create(YOLO_MODEL_URL, {
-      // Not 'webgl': it can't run the operators in a current YOLOv8 export, and
+      // Not 'webgl': it can't run every operator the model may need, and
       // ONNX Runtime doesn't fall back to the next provider when that happens.
       executionProviders: ['wasm'],
     });
     state.modelReady = true;
-    el.textContent = 'model: YOLOv8n ✓';
+    el.textContent = 'model: YOLOX ✓';
     el.className = 'ready';
     setTimeout(() => { el.textContent = ''; }, 3000);
   } catch (e) {
@@ -538,8 +539,8 @@ function modelUnavailable(err) {
   }
 })();
 
-// ── YOLOv8 inference helpers ──────────────────────────────────────
-const YOLO_SIZE   = 640;
+// ── YOLOX inference helpers ───────────────────────────────────────
+const YOLO_SIZE   = 416;  // the size yolox_tiny.onnx was made for
 const CONF_THRESH = 0.25;
 const NMS_THRESH  = 0.45;
 // Only care about persons (0) and bicycles (1) from the 80 COCO classes
@@ -548,7 +549,7 @@ const YOLO_CLASSES = { 0: 'person', 1: 'bicycle' };
 async function runYolo() {
   if (!state.modelReady || !state.ortSession) return [];
 
-  // ── Letterbox: resize the *video* element into 640×640 with grey padding ──
+  // ── Letterbox: resize the *video* element into the top left corner, grey padding ──
   // Read from video directly (not the display canvas) so the FINISH overlay
   // and detection boxes don't contaminate the model input.
   const srcW = video.videoWidth  || canvas.width;
@@ -557,49 +558,49 @@ async function runYolo() {
   off.width = off.height = YOLO_SIZE;
   const offCtx = off.getContext('2d');
   const scale  = Math.min(YOLO_SIZE / srcW, YOLO_SIZE / srcH);
-  const dw     = Math.round((YOLO_SIZE - srcW * scale) / 2);
-  const dh     = Math.round((YOLO_SIZE - srcH * scale) / 2);
   const dW     = Math.round(srcW * scale);
   const dH     = Math.round(srcH * scale);
   offCtx.fillStyle = 'rgb(114,114,114)';
   offCtx.fillRect(0, 0, YOLO_SIZE, YOLO_SIZE);
-  offCtx.drawImage(video, dw, dh, dW, dH);
+  offCtx.drawImage(video, 0, 0, dW, dH);
 
-  // ── Build [1, 3, 640, 640] NCHW float32 tensor (RGB, /255) ───
+  // ── Build [1, 3, size, size] NCHW float32 tensor (BGR, 0–255) ─
   const px  = offCtx.getImageData(0, 0, YOLO_SIZE, YOLO_SIZE).data;
   const inp = new Float32Array(3 * YOLO_SIZE * YOLO_SIZE);
   const pl  = YOLO_SIZE * YOLO_SIZE;
   for (let i = 0; i < pl; i++) {
-    inp[i]        = px[i * 4]     / 255; // R
-    inp[i + pl]   = px[i * 4 + 1] / 255; // G
-    inp[i + pl*2] = px[i * 4 + 2] / 255; // B
+    inp[i]        = px[i * 4 + 2]; // B
+    inp[i + pl]   = px[i * 4 + 1]; // G
+    inp[i + pl*2] = px[i * 4];     // R
   }
 
   const tensor  = new ort.Tensor('float32', inp, [1, 3, YOLO_SIZE, YOLO_SIZE]);
   const results = await state.ortSession.run({ images: tensor });
-  const raw     = results['output0'].data; // [1, 84, 8400]
-  const N       = 8400;
+  const raw     = results['output'].data; // [1, cells, 85]: x, y, w, h, objectness, 80 classes
 
   // ── Decode predictions ────────────────────────────────────────
+  // One row per cell of three grids, with cells of 8, 16 and 32 px
   const dets = [];
-  for (let i = 0; i < N; i++) {
+  let row = 0;
+  for (const stride of [8, 16, 32])
+  for (let gy = 0; gy < YOLO_SIZE / stride; gy++)
+  for (let gx = 0; gx < YOLO_SIZE / stride; gx++) {
+    const o = 85 * row++;
     let bestScore = CONF_THRESH, bestCls = -1;
     for (const cidx of Object.keys(YOLO_CLASSES)) {
-      const s = raw[(4 + +cidx) * N + i];
+      const s = raw[o + 4] * raw[o + 5 + +cidx];
       if (s > bestScore) { bestScore = s; bestCls = +cidx; }
     }
     if (bestCls === -1) continue;
 
-    // cx,cy,w,h in letterbox pixel space → undo padding+scale → canvas px
-    // Note: inference used native video dims (srcW×srcH), so we scale to canvas.
-    const cx_lb = raw[0 * N + i], cy_lb = raw[1 * N + i];
-    const w_lb  = raw[2 * N + i], h_lb  = raw[3 * N + i];
+    const cx = (raw[o] + gx) * stride, cy = (raw[o + 1] + gy) * stride;
+    const w  = Math.exp(raw[o + 2]) * stride, h = Math.exp(raw[o + 3]) * stride;
     // First convert to native-video px, then to canvas px
     const vidScale = canvas.width / srcW;
-    const x1 = ((cx_lb - w_lb / 2 - dw) / scale) * vidScale;
-    const y1 = ((cy_lb - h_lb / 2 - dh) / scale) * vidScale;
-    const bw  = (w_lb / scale) * vidScale;
-    const bh  = (h_lb / scale) * vidScale;
+    const x1 = ((cx - w / 2) / scale) * vidScale;
+    const y1 = ((cy - h / 2) / scale) * vidScale;
+    const bw  = (w / scale) * vidScale;
+    const bh  = (h / scale) * vidScale;
     const cx1 = Math.max(0, x1);
     const cy1 = Math.max(0, y1);
     const cw  = Math.min(canvas.width  - cx1, bw);
@@ -1438,7 +1439,7 @@ function drawOverlay() {
   ctx.fillStyle = '#f0c04a';
   ctx.fillText('FINISH', mx, my - 10);
 
-  // ── Draw YOLOv8 detection boxes ─────────────────────────────
+  // ── Draw YOLOX detection boxes ──────────────────────────────
   const COLORS    = { bicycle: '#4cddff', person: '#c084fc' };
   const FONT_FACE = getComputedStyle(document.body).fontFamily;
   for (const d of state.lastDetections) {
@@ -1504,7 +1505,7 @@ function drawOverlay() {
   if (state.bikeFilter && !state.modelReady && !state.modelFailed) {
     ctx.save();
     ctx.font        = 'bold 11px ' + getComputedStyle(document.body).fontFamily;
-    const msg       = '⏳ Loading YOLOv8…';
+    const msg       = '⏳ Loading YOLOX…';
     const bw2       = ctx.measureText(msg).width + 12;
     ctx.globalAlpha = 0.75;
     ctx.fillStyle   = '#1a1a2e';

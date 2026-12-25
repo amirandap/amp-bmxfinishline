@@ -46,7 +46,7 @@ def ready(response: Response, db: Session = Depends(get_db)):
         database = "ok"
 
     engine = get_config().ocr.engine
-    has_detector = find_spec("ultralytics") is not None
+    has_detector = find_spec("onnxruntime") is not None
     has_engine = find_spec(_OCR_MODULES.get(engine, engine)) is not None
     if database != "ok":
         status = "unavailable"

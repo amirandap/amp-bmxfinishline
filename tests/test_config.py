@@ -49,7 +49,7 @@ def test_defaults(load):
 
 @pytest.mark.parametrize("text", [
     "ocr: {engine: easyorc}",
-    "tracker: {type: bytetracker}",
+    "yolo: {imgsz: 64}",
     "crossing: {crossing_direction: left}",
     "crossing: {crossing_point: bottom}",
     "burst: {frames_before: -1}",
@@ -69,12 +69,12 @@ def test_empty_section(load):
 
 
 def test_env_overrides(load, monkeypatch):
-    monkeypatch.setenv("FINISHLINE_YOLO_MODEL", "yolov8s.pt")
+    monkeypatch.setenv("FINISHLINE_YOLO_MODEL", "yolox_m")
     monkeypatch.setenv("FINISHLINE_OUTPUT_BASE_DIR", "/elsewhere")
     monkeypatch.setenv("FINISHLINE_CROSSING_LINE_MARGIN", "0.1")
     monkeypatch.setenv("FINISHLINE_OCR_ENGINE", "tesseract")
     cfg = load("ocr: {engine: paddleocr}")
-    assert cfg.yolo.model == "yolov8s.pt"
+    assert cfg.yolo.model == "yolox_m"
     assert cfg.output.base_dir == "/elsewhere"
     assert cfg.crossing.line_margin == 0.1
     assert cfg.ocr.engine == "tesseract"
