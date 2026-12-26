@@ -16,7 +16,7 @@ No chips, no mats, no cloud. It runs on your laptop.
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 ![Docker](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)
 
-[Quick start](#-quick-start) · [Race day](#-race-day-in-six-steps) · [How it works](#-how-it-works) · [Accuracy](#-accuracy-and-limits) · [API](#-api) · [Development](#-development)
+[Quick start](#-quick-start) · [Race day](#-race-day-in-six-steps) · [How it works](#-how-it-works) · [API](#-api) · [Development](#-development)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/review-dark.webp">
@@ -94,7 +94,7 @@ The first line speeds up plate reading, the other two rider detection. Pick the 
 
 | | Step | What you do |
 |:-:|---|---|
-| 1 | **Create** | Name the race: *Boys 12 – Final*. |
+| 1 | **Create** | Name the race: *Participants 12 – Final*. |
 | 2 | **Video** | Upload the clip, or enter a stream address. |
 | 3 | **Calibrate** | Check the suggested finish line, or drag it into place. Outline the track to ignore spectators. |
 | 4 | **Process** | Press start. Riders appear as they are found. |
@@ -152,23 +152,6 @@ flowchart LR
 - **Doubt stays visible:** if two numbers are nearly tied, or one is part of the other (`8` and `88`), the rider goes to review. So does the same number read twice, and a rider who was hidden at the line.
 - **It learns within a race:** confirmed plates become references that give later readings a second opinion.
 
-## 🎯 Accuracy and limits
-
-> [!IMPORTANT]
-> This has been tested on **synthetic clips only**, not yet on real race footage. Check the results against your video before you publish them.
-
-| Test (YOLOX-s and EasyOCR, 4 CPU cores) | Riders found | Order | Plates |
-|---|:-:|:-:|:-:|
-| Demo clip, two riders 150 ms apart in different lanes | 4 of 4 | ✅ | 4 of 4 |
-| Two clips of side-on cyclists, 0.2–1 s apart | 8 of 8 | ✅ | 7 of 8, the other sent to review |
-| Four side-on pairs, 100–250 ms apart, one half hidden | **4 of 8** | – | – |
-
-- **Hidden riders are missed.** Seen from the side, two riders less than about 250 ms apart often count as one, without a warning. A larger model didn't help. Film from a higher angle, and use **Add a rider** when someone is missing.
-- **Plates have to be visible.** A number that is half covered can be read as a part of itself. Few readings go to review, but look over the approved ones too.
-- **Live video needs power.** Detection takes about 65 ms per frame on those 4 CPU cores, about 15 fps before any plate is read. Use a GPU or a lower frame rate. The page shows how many seconds it is behind. **Stop** still checks what was received, for up to a minute. Video waiting to be checked can take over 1 GB of memory.
-- **Uploaded files just take longer.** The 5.5 s demo clip took about 20–25 s.
-- **Not for official results on its own.** It isn't certified timing equipment.
-
 ## ⚙️ Configuration
 
 Defaults are in [`config.yaml`](config.yaml), with comments. To override one, copy [`.env.example`](.env.example) to `.env` or set `FINISHLINE_<SECTION>_<FIELD>`.
@@ -194,7 +177,7 @@ Everything the UI does goes through the API. Interactive docs: **http://localhos
 
 ```bash
 API=http://localhost:8000
-RACE=$(curl -s --json '{"name": "Boys 12 - Final"}' $API/races | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+RACE=$(curl -s --json '{"name": "Participants 12 - Final"}' $API/races | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 
 VIDEO=$(curl -s -F file=@data/demo_race.mp4 $API/races/$RACE/upload | python3 -c 'import json,sys; print(json.load(sys.stdin)["path"])')
 curl --json '{"finish_line": [[700,330],[700,719]], "roi_polygon": [[0,210],[1280,210],[1280,720],[0,720]]}' $API/races/$RACE/calibration
