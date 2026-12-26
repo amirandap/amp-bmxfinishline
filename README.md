@@ -2,10 +2,12 @@
 
 # 🏁 Finishline
 
-**Photo-finish timing for BMX and grassroots bike races, from one ordinary camera.**
+**Open-source photo-finish timing software for BMX and grassroots bike races, from one ordinary camera.**
 
 Point a phone at the line, upload the clip, and get the finish order with times and plate numbers.<br>
 No chips, no mats, no cloud. It runs on your laptop.
+
+[Website](https://amirandap.github.io/amp-bmxfinishline/) · [En español](#-en-español)
 
 [![CI](https://github.com/amirandap/amp-bmxfinishline/actions/workflows/ci.yml/badge.svg)](https://github.com/amirandap/amp-bmxfinishline/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
@@ -239,6 +241,20 @@ curl --json '{"input_type": "rtmp", "input": "rtmp://192.168.1.20/live/finish", 
 `input` accepts `rtmp`, `rtmps`, `rtsp`, `http`, `https` and `srt` addresses. The size and frame rate are detected when you leave them out. Streaming has only been tested with local sources, not with a real camera, so try your setup before race day.
 
 </details>
+
+## ❓ FAQ
+
+**Can I time a BMX race without transponder chips?** Yes. Finishline reads the finish order, times and plate numbers from video of the finish line. It isn't certified timing equipment, so check the results against your video.
+
+**Do I need a special photo-finish camera?** No. A phone or any camera that records video works. 60 fps or more gives closer timing and sharper plates.
+
+**Does it work without internet?** The Docker image includes the models, so it runs at a track with no connection.
+
+**Can I use it for road cycling, MTB or running?** It was built for BMX and bike races. Other sports haven't been tested.
+
+## 🇪🇸 En español
+
+**Finishline es un software open source de cronometraje photo-finish para carreras de BMX y ciclismo de base.** Con el video de una sola cámara entrega el orden de llegada, los tiempos y los dorsales, sin chips, alfombras ni nube. Los dorsales dudosos quedan marcados para revisión humana. Hasta ahora solo se ha probado con clips sintéticos. La interfaz está en inglés; para instalarlo sigue la sección [Quick start](#-quick-start).
 
 ## 🛠 Development
 
