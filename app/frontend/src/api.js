@@ -99,3 +99,16 @@ export function uploadVideo(raceId, file, onProgress) {
   });
   return { promise, cancel: () => xhr.abort() };
 }
+
+export async function uploadPhotos(raceId, files) {
+  const form = new FormData();
+  for (const file of files) form.append('files', file);
+  let res;
+  try {
+    res = await fetch(API_BASE + racePath(raceId, '/photos'), { method: 'POST', body: form });
+  } catch {
+    throw new ApiError('The upload didn’t get through. The photos may be over the server’s size limit.', 0);
+  }
+  if (!res.ok) throw new ApiError(errorMessage(await res.json().catch(() => null), res.status), res.status);
+  return res.json();
+}

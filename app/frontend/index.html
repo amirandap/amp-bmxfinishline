@@ -64,7 +64,15 @@
 
       <!-- Video -->
       <section class="panel" data-step="upload" aria-labelledby="h-upload" hidden>
-        <h2 id="h-upload">Finish-line video</h2>
+        <h2 id="h-upload">Finish-line photos</h2>
+        <div class="dropzone" id="photo-zone">
+          <p>Drop one photo per participant here, or</p>
+          <label class="button primary" for="photo-input">Choose photos</label>
+          <input type="file" id="photo-input" class="visually-hidden" accept="image/jpeg,image/png,.jpg,.jpeg,.png" multiple>
+          <p class="hint" id="photo-hint" role="status">JPEG or PNG. They are ordered by the time each was taken. A new batch replaces the earlier automatic results.</p>
+        </div>
+        <details id="video-extract">
+          <summary>No photos? Extract them from a video or live stream</summary>
         <fieldset class="segmented" id="source-kind">
           <legend class="visually-hidden">Where the video comes from</legend>
           <label><input type="radio" name="source" value="file" checked><span>Video file</span></label>
@@ -107,6 +115,7 @@
           <div class="field"><label for="stream-fps">Frames per second</label><input type="number" id="stream-fps" min="1" max="240" step="any" value="30" required></div>
           <button type="submit" class="primary">Use this stream</button>
         </form>
+        </details>
       </section>
 
       <!-- Calibrate -->

@@ -77,7 +77,7 @@ export function applyError(message) {
 async function start() {
   const source = currentSource();
   if (!source) {
-    toast('Add a video first.', 'error');
+    toast('Add photos or a video first.', 'error');
     goTo('upload');
     return;
   }

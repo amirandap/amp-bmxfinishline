@@ -10,6 +10,7 @@ Finishline is licensed under the [Apache License 2.0](LICENSE). It builds on the
 | [PyTorch](https://github.com/pytorch/pytorch), torchvision | Needed by EasyOCR | BSD-3-Clause and others |
 | [python-bidi](https://github.com/MeirKriheli/python-bidi) | Needed by EasyOCR, unmodified | LGPL-3.0 |
 | [OpenCV](https://github.com/opencv/opencv), NumPy, SciPy | Images and numbers | Apache-2.0, BSD-3-Clause |
+| [Pillow](https://github.com/python-pillow/Pillow) | Capture time of photos | MIT-CMU |
 | FastAPI, Uvicorn, Pydantic, SQLAlchemy, Alembic | API and database | MIT, BSD-3-Clause |
 | [psycopg](https://github.com/psycopg/psycopg) | PostgreSQL only, unmodified | LGPL-3.0 |
 | [Barlow Condensed](https://github.com/jpt/barlow) | Font of the web UI | [OFL-1.1](app/frontend/public/barlow-font-license.txt) |
@@ -17,7 +18,7 @@ Finishline is licensed under the [Apache License 2.0](LICENSE). It builds on the
 
 `demo.html` also loads [Tesseract.js](https://github.com/naptha/tesseract.js) (Apache-2.0) and ONNX Runtime Web (MIT) from a CDN.
 
-The tracker in `app/core/tracking.py` is our own code. It follows the method published as [ByteTrack](https://arxiv.org/abs/2110.06864) (Zhang et al., ECCV 2022).
+The tracker in `app/extractors/video/tracking.py` is our own code. It follows the method published as [ByteTrack](https://arxiv.org/abs/2110.06864) (Zhang et al., ECCV 2022).
 
 ## If you distribute a Docker image
 

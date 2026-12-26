@@ -10,8 +10,8 @@ import onnx
 import pytest
 from onnx import TensorProto, helper
 
-from app.core import yolox
-from app.core.yolox import Yolox, find_weights
+from app.extractors.video import yolox
+from app.extractors.video.yolox import Yolox, find_weights
 
 PERSON, BICYCLE, CAR = 0, 1, 2
 

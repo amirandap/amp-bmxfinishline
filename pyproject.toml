@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "grassroot-finishline-backend"
 version = "1.0.0"
-description = "Open-source photo-finish timing for BMX and bike races from video, with plate number OCR"
+description = "Open-source photo-finish timing for BMX and bike races from finish-line photos, with plate number OCR and optional video extraction"
 keywords = ["bmx", "photo-finish", "race-timing", "cycling", "finish-line", "computer-vision", "ocr", "yolox"]
 readme = "README.md"
 license = "Apache-2.0"

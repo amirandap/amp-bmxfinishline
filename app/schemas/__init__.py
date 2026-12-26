@@ -158,7 +158,7 @@ class ProcessOptions(BaseModel):
 
 
 class ProcessStartIn(BaseModel):
-    input_type: str = Field(..., pattern="^(file|rtmp)$")
+    input_type: str = Field(..., pattern="^(file|rtmp|photos)$")
     input: str = Field(..., min_length=1)
     options: Optional[ProcessOptions] = None
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from app.core.geometry import bbox_bottom_center
 
 
@@ -45,3 +47,38 @@ class Detection:
             return self.x2, self.y2
         # default: bottom_center
         return self.bottom_center
+
+
+class Frame:
+    """Container for a single video frame with timestamp."""
+
+    __slots__ = ("image", "timestamp_ms", "index", "detections")
+
+    def __init__(
+        self,
+        image: np.ndarray,
+        timestamp_ms: float,
+        index: int,
+        detections: list[Detection] | None = None,
+    ):
+        self.image = image
+        self.timestamp_ms = timestamp_ms
+        self.index = index
+        # Tracked objects in this frame; None when the frame was never analysed
+        self.detections = detections
+
+
+@dataclass
+class Candidate:
+    """One participant at the line, as an extractor hands it to processing."""
+    track_id: int
+    timestamp_ms: float       # sub-frame interpolated when enabled
+    frame_index: int
+    detection: Detection | None  # None: the whole photo is the participant
+    interpolated: bool = False  # True when timestamp was sub-frame refined
+    # The same rider's other track (person for a bicycle, bicycle for a person)
+    partner_id: int | None = None
+    # Earlier ids of these two tracks, from before the tracker lost them
+    former_ids: tuple[int, ...] = ()
+    # False when nobody saw the crossing: the rider was hidden and turned up beyond the line
+    observed: bool = True

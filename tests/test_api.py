@@ -382,7 +382,7 @@ class TestAutoDetectCalibration:
 
 class TestLineFinder:
     def test_vertical_band_is_measured_across_the_frame(self):
-        from app.core.linefinder import detect_finish_line
+        from app.extractors.video.linefinder import detect_finish_line
 
         frame = np.zeros((360, 640, 3), np.uint8)
         frame[20:340, 95:105] = 255  # the brighter, longer line, at x = 0.16
@@ -392,7 +392,7 @@ class TestLineFinder:
 
     def test_merges_fragments_drawn_in_opposite_directions(self):
         """179° and -179° are 2° apart; the old code saw 358° and kept two halves."""
-        from app.core.linefinder import _merge_collinear
+        from app.extractors.video.linefinder import _merge_collinear
 
         merged = _merge_collinear([(200, 101, 0, 100), (400, 99, 210, 101)])
         assert len(merged) == 1
@@ -404,7 +404,7 @@ class TestLineFinder:
     ])
     def test_line_direction_is_stable(self, monkeypatch, orientation, segment):
         """crossing_direction depends on which end comes first."""
-        from app.core import linefinder
+        from app.extractors.video import linefinder
 
         monkeypatch.setattr(linefinder, "_run_lsd", lambda gray: np.array([segment], np.float32))
         start, end = linefinder.detect_finish_line(np.zeros((180, 320, 3), np.uint8), orientation=orientation)
@@ -413,7 +413,7 @@ class TestLineFinder:
 
     @pytest.mark.parametrize("shape", [(-1, 1, 4), (-1, 4)])
     def test_accepts_opencv_4_and_5_segment_arrays(self, monkeypatch, shape):
-        from app.core import linefinder
+        from app.extractors.video import linefinder
 
         segments = np.array([[10, 80, 300, 80]], np.float32).reshape(shape)
         monkeypatch.setattr(linefinder, "_run_lsd", lambda gray: segments)
@@ -421,12 +421,12 @@ class TestLineFinder:
         assert linefinder.detect_finish_line(frame) == ([10, 116], [300, 116])
 
     def test_keeps_different_angles_apart(self):
-        from app.core.linefinder import _merge_collinear
+        from app.extractors.video.linefinder import _merge_collinear
 
         assert len(_merge_collinear([(0, 100, 200, 100), (100, 0, 100, 200)])) == 2
 
     def test_frame_past_the_end_is_the_last_one(self, make_video):
-        from app.core.linefinder import extract_frame
+        from app.extractors.video.linefinder import extract_frame
 
         video = str(make_video(bar=None, frames=20))
         last = extract_frame(video, 19)
@@ -436,13 +436,13 @@ class TestLineFinder:
             assert frame is not None and abs(float(frame.mean()) - float(last.mean())) < 3
 
     def test_frame_by_time(self, make_video):
-        from app.core.linefinder import extract_frame
+        from app.extractors.video.linefinder import extract_frame
 
         frame = extract_frame(str(make_video(bar=None, frames=20, fps=10)), t_ms=1000)
         assert abs(float(frame.mean()) - 10 * 8) < 6
 
     def test_unreadable_file(self, tmp_path):
-        from app.core.linefinder import extract_frame
+        from app.extractors.video.linefinder import extract_frame
 
         bad = tmp_path / "bad.mp4"
         bad.write_bytes(b"not a video")

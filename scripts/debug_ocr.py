@@ -19,7 +19,7 @@ import cv2
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config import get_config  # noqa: E402
-from app.core.ingest import Frame  # noqa: E402
+from app.extractors.video.ingest import Frame  # noqa: E402
 from app.core.ocr import extract_bib, get_ocr_engine  # noqa: E402
 from app.core.types import Detection  # noqa: E402
 
@@ -65,7 +65,7 @@ def main() -> None:
 
     model = None
     if not args.no_yolo:
-        from app.core.yolox import Yolox, find_weights
+        from app.extractors.video.yolox import Yolox, find_weights
 
         weights = find_weights(args.model or config.yolo.model, config.yolo.weights_dir)
         model = Yolox(weights, config.yolo.device)

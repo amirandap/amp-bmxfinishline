@@ -15,8 +15,9 @@ import pytest
 from sqlalchemy.orm import sessionmaker
 
 from app.config import AppConfig
-from app.core import ingest, ocr, pipeline, recorder
-from app.core.ingest import Frame, FrameSource
+from app.core import ocr, pipeline, recorder
+from app.extractors.video import ingest
+from app.extractors.video.ingest import Frame, FrameSource
 from app.core.pipeline import _CameraMovementDetector, get_pipeline, start_pipeline, stop_pipeline
 from app.core.types import Detection
 from app.models import init_db, make_engine
@@ -138,7 +139,7 @@ class World:
             world.source_args = kwargs
             return world.source
 
-        monkeypatch.setitem(sys.modules, "app.core.detection", types.SimpleNamespace(Detector=Detector))
+        monkeypatch.setitem(sys.modules, "app.extractors.video.detection", types.SimpleNamespace(Detector=Detector))
         monkeypatch.setattr(ingest, "create_source", create_source)
         monkeypatch.setattr(pipeline, "get_config", lambda: self.cfg)
         monkeypatch.setattr(recorder, "get_ocr_engine", lambda name: self.engine)
@@ -266,7 +267,7 @@ def test_real_video_file(world, tmp_path, monkeypatch):
             return [Detection(1, xs.min(), ys.min(), xs.max(), ys.max(), 0.9, 0)]
 
     monkeypatch.undo()
-    monkeypatch.setitem(sys.modules, "app.core.detection", types.SimpleNamespace(Detector=GreenDetector))
+    monkeypatch.setitem(sys.modules, "app.extractors.video.detection", types.SimpleNamespace(Detector=GreenDetector))
     monkeypatch.setattr(pipeline, "get_config", lambda: world.cfg)
     engine = FakeEngine()
     engine.read_bib = lambda image: [("7", 0.9)]
@@ -690,10 +691,10 @@ def test_gallery_confidence_from_the_bib_crop(world):
 
 def test_missing_dependency(world, monkeypatch):
     # The import used to be outside the try: thread dead, state "running" for good
-    monkeypatch.setitem(sys.modules, "app.core.detection", None)
+    monkeypatch.setitem(sys.modules, "app.extractors.video.detection", None)
     status = world.run(Script({}))
     assert status.state == "error"
-    assert "app.core.detection" in status.error and "requirements.txt" in status.error
+    assert "app.extractors.video.detection" in status.error and "requirements.txt" in status.error
 
 
 def test_race_without_calibration(world):
@@ -753,9 +754,9 @@ def test_on_ready_is_not_called_when_the_run_cannot_work(world, monkeypatch, bro
     elif broken == "first frame":
         source.fail_at = 0
     elif broken == "detector":
-        monkeypatch.setattr(sys.modules["app.core.detection"], "Detector", fail)
+        monkeypatch.setattr(sys.modules["app.extractors.video.detection"], "Detector", fail)
     else:
-        monkeypatch.setattr(sys.modules["app.core.detection"].Detector, "detect_and_track", fail)
+        monkeypatch.setattr(sys.modules["app.extractors.video.detection"].Detector, "detect_and_track", fail)
     called = []
     pipe = world.start(source, "rtmp", on_ready=lambda db: called.append(1) or _forget_old_arrivals(db))
     assert pipe.join(10) and pipe.status.state == "error"

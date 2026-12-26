@@ -1,11 +1,12 @@
 // Video step: upload with progress, a file already on the server, or a live stream.
 
-import { API_BASE, api, racePath, uploadVideo } from './api.js';
+import { API_BASE, api, racePath, uploadPhotos, uploadVideo } from './api.js';
 import { videoChanged } from './calibration.js';
 import { $, toast } from './dom.js';
 import { baseName, formatBytes } from './format.js';
 import { recall, remember } from './memory.js';
 import { videoSaved } from './races.js';
+import { applyStatus } from './process.js';
 import { chosenStream } from './results.js';
 import { goTo } from './steps.js';
 import { emit, isActive, on, store } from './store.js';
@@ -38,6 +39,7 @@ export function setupVideo() {
     zone.classList.remove('over');
     if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]);
   });
+  setupPhotos();
   $('#upload-cancel').addEventListener('click', () => uploads.get(store.race.id)?.cancel());
   $('#source-kind').addEventListener('change', renderKind);
   $('#path-form').addEventListener('submit', useServerPath);
@@ -61,6 +63,53 @@ export function setupVideo() {
   on('status', render);
 }
 
+function setupPhotos() {
+  const input = $('#photo-input');
+  const zone = $('#photo-zone');
+  input.addEventListener('change', () => {
+    sendPhotos([...input.files]);
+    input.value = '';
+  });
+  zone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    zone.classList.add('over');
+  });
+  zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+  zone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    zone.classList.remove('over');
+    sendPhotos([...e.dataTransfer.files]);
+  });
+}
+
+/** Upload one batch and read it straight away: photos need no calibration. */
+async function sendPhotos(files) {
+  const { race } = store;
+  if (!files.length) return;
+  if (isActive(store.status.state)) {
+    toast('Stop the current run before adding photos.', 'error');
+    return;
+  }
+  const hint = $('#photo-hint');
+  const usual = hint.textContent;
+  hint.textContent = `Uploading ${files.length} photos…`;
+  $('#photo-input').disabled = true;
+  try {
+    const { path } = await uploadPhotos(race.id, files);
+    const status = await api('POST', racePath(race.id, '/process/start'), {
+      input_type: 'photos', input: path, options: { reset: true },
+    });
+    if (store.race?.id !== race.id) return;
+    applyStatus(status);
+    goTo('process');
+  } catch (error) {
+    toast(`${race.name}: ${error.message}`, 'error');
+  } finally {
+    hint.textContent = usual;
+    $('#photo-input').disabled = false;
+  }
+}
+
 /** A stream is only known to this browser, so a video added since then replaces it. */
 function readStream() {
   store.stream = chosenStream(recall(store.race.id), store.race.video_path);
@@ -76,6 +125,7 @@ function render() {
   if (!store.race) return;
   const current = uploads.get(store.race.id);
   const name = baseName(store.race.video_path);
+  if (name || store.stream) $('#video-extract').open = true;
   $('#video-current').hidden = !name;
   $('#video-current').textContent = name ? `On the server: ${name}` : '';
   $('#video-label').textContent = name ? 'Replace the video' : 'Choose a video';
