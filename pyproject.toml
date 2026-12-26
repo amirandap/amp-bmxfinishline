@@ -5,12 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "grassroot-finishline-backend"
 version = "1.0.0"
-description = "Bicycle race finish-line detection backend with OCR bib reading"
+description = "Open-source photo-finish timing for BMX and bike races from video, with plate number OCR"
+keywords = ["bmx", "photo-finish", "race-timing", "cycling", "finish-line", "computer-vision", "ocr", "yolox"]
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.11"
 dynamic = ["dependencies", "optional-dependencies"]
+
+[project.urls]
+Homepage = "https://amirandap.github.io/amp-bmxfinishline/"
+Repository = "https://github.com/amirandap/amp-bmxfinishline"
 
 [tool.setuptools.dynamic]
 dependencies = { file = ["requirements/core.txt", "requirements/ml.txt"] }
