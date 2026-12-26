@@ -4,15 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Finishline: open-source BMX photo-finish timing software</title>
-<meta name="description" content="Get finish order, times and plate numbers from one camera. Free, open-source photo-finish timing for BMX and grassroots bike races, on your own laptop.">
+<meta name="description" content="Get finish order, times and plate numbers from finish-line photos. Free, open-source photo-finish timing for BMX and grassroots bike races, on your own laptop.">
 <link rel="canonical" href="https://amirandap.github.io/amp-bmxfinishline/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Finishline: open-source BMX photo-finish timing software">
-<meta property="og:description" content="Get finish order, times and plate numbers from one camera. Free, open-source photo-finish timing for BMX and grassroots bike races, on your own laptop.">
+<meta property="og:description" content="Get finish order, times and plate numbers from finish-line photos. Free, open-source photo-finish timing for BMX and grassroots bike races, on your own laptop.">
 <meta property="og:url" content="https://amirandap.github.io/amp-bmxfinishline/">
 <meta property="og:image" content="https://amirandap.github.io/amp-bmxfinishline/og.png">
 <meta name="twitter:card" content="summary_large_image">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Finishline", "description": "Get finish order, times and plate numbers from one camera. Free, open-source photo-finish timing for BMX and grassroots bike races, on your own laptop.", "url": "https://amirandap.github.io/amp-bmxfinishline/", "image": "https://amirandap.github.io/amp-bmxfinishline/og.png", "applicationCategory": "SportsApplication", "operatingSystem": "macOS, Linux, Docker", "license": "https://www.apache.org/licenses/LICENSE-2.0", "codeRepository": "https://github.com/amirandap/amp-bmxfinishline", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Finishline", "description": "Get finish order, times and plate numbers from finish-line photos. Free, open-source photo-finish timing for BMX and grassroots bike races, on your own laptop.", "url": "https://amirandap.github.io/amp-bmxfinishline/", "image": "https://amirandap.github.io/amp-bmxfinishline/og.png", "applicationCategory": "SportsApplication", "operatingSystem": "macOS, Linux, Docker", "license": "https://www.apache.org/licenses/LICENSE-2.0", "codeRepository": "https://github.com/amirandap/amp-bmxfinishline", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}</script>
 <style>
 :root{color-scheme:light dark}
 body{font:1.05rem/1.6 system-ui,sans-serif;max-width:46rem;margin:auto;padding:1.5rem}
@@ -25,15 +25,15 @@ pre{overflow:auto;padding:1rem;border:1px solid #8884;border-radius:8px}
 <body>
 <main>
 <h1>Open-source photo-finish timing for BMX races</h1>
-<p><strong>Finishline</strong> turns video from one ordinary camera into the finish order, with times and plate numbers. No chips, no mats, no cloud: it runs on your laptop.</p>
+<p><strong>Finishline</strong> turns finish-line photos, one per participant, into the finish order with times and plate numbers. No photos? Extract them from a video. No chips, no mats, no cloud: it runs on your laptop.</p>
 <p><a class="cta" href="https://github.com/amirandap/amp-bmxfinishline">Get it on GitHub</a></p>
 <img src="screenshot.webp" width="2040" height="1440" alt="Finish order board showing riders, plate numbers and finish times (sample data)">
 <h2>What you get</h2>
 <ul>
-<li>Every rider who crosses the line, timed between frames, with the gap to the winner.</li>
-<li>Plate numbers read by OCR; doubtful ones are marked for review.</li>
+<li>Upload JPEG or PNG photos, ordered by the time each was taken.</li>
+<li>Plate numbers suggested by OCR; you confirm those read from a single photo.</li>
 <li>Manual correction, and export to CSV or JSON.</li>
-<li>Video files (MP4, MOV, MKV) or a live RTMP/RTSP stream.</li>
+<li>Optional extraction from video files (MP4, MOV, MKV) or a live RTMP/RTSP stream.</li>
 </ul>
 <h2>Quick start</h2>
 <p>You need Python 3.11+, Node 22 and <code>make</code>.</p>
@@ -42,11 +42,11 @@ cd amp-bmxfinishline
 make setup
 make run</code></pre>
 <h2>Questions</h2>
-<h3>Can I time a BMX race without transponder chips?</h3><p>Yes. Finishline reads the finish order, times and plate numbers from video of the finish line. It isn't certified timing equipment, so check the results against your video.</p><h3>Do I need a special photo-finish camera?</h3><p>No. A phone or any camera that records video works. 60 fps or more gives closer timing and sharper plates.</p><h3>Does it work without internet?</h3><p>The Docker image includes the models, so it runs at a track with no connection.</p>
+<h3>Can I time a BMX race without transponder chips?</h3><p>Yes. Finishline builds the finish order, times and plate numbers from finish-line photos, or from video. It isn't certified timing equipment, so check the results against your video.</p><h3>Do I need a special photo-finish camera?</h3><p>No. A phone or any camera works. For video extraction, 60 fps or more gives closer timing and sharper plates.</p><h3>Does it work without internet?</h3><p>The Docker image includes the models, so it runs at a track with no connection.</p>
 <p><em>Status: tested on synthetic clips only, not yet on real race footage.</em></p>
 <section lang="es">
 <h2>En español</h2>
-<p>Software open source de cronometraje photo-finish para carreras de BMX y ciclismo de base: orden de llegada, tiempos y dorsales con una sola cámara. La interfaz está en inglés.</p>
+<p>Software open source de cronometraje photo-finish para carreras de BMX y ciclismo de base: orden de llegada, tiempos y dorsales a partir de fotos de la meta, que también se pueden extraer de un video. La interfaz está en inglés.</p>
 </section>
 </main>
 <footer><p>Apache-2.0 · <a href="https://github.com/amirandap/amp-bmxfinishline">Source code</a> · Screenshots show drawn sample riders.</p></footer>
