@@ -14,10 +14,13 @@ import cv2
 import numpy as np
 
 from app.config import OcrConfig
-from app.core.ingest import Frame
-from app.core.types import Detection
+from app.core.types import Detection, Frame
 
 logger = logging.getLogger(__name__)
+
+
+# Longest side of a whole photo given to OCR, which then zooms in on it
+_PHOTO_MAX_SIDE = 960
 
 
 @dataclass
@@ -461,6 +464,18 @@ def bib_views(
         if crop.size:
             crops.append((f.index, crop.copy()))  # a view would keep the whole frame alive
     return BibViews(crops, crossing_frame_index)
+
+
+def photo_views(frames: list[Frame]) -> BibViews:
+    """Candidates that are photos of one participant: the number may be anywhere on them."""
+    crops = []
+    for f in frames:
+        scale = min(1.0, _PHOTO_MAX_SIDE / max(f.image.shape[:2]))
+        image = f.image if scale == 1.0 else cv2.resize(
+            f.image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA,
+        )
+        crops.append((f.index, image.copy()))
+    return BibViews(crops)
 
 
 def read_bib(

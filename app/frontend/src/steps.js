@@ -7,7 +7,7 @@ import { STEPS, currentStep, duplicateBibs, needsReview } from './results.js';
 import { emit, isActive, on, store } from './store.js';
 
 const NAMES = {
-  create: 'Create', upload: 'Video', calibrate: 'Calibrate', process: 'Process', review: 'Review', export: 'Export',
+  create: 'Create', upload: 'Photos', calibrate: 'Calibrate', process: 'Process', review: 'Review', export: 'Export',
 };
 
 const hasSource = () => Boolean(store.stream || store.race?.video_path);
@@ -31,10 +31,10 @@ function details() {
   const processed = store.arrivals.length > 0 || state === 'finished';
   return {
     create: { done: true, text: 'Done' },
-    upload: { done: hasSource(), text: video || 'No video yet' },
+    upload: { done: hasSource() || processed, text: video || (processed ? 'Added' : 'None yet') },
     calibrate: {
       done: calibrationReady(),
-      text: store.calibrationDirty ? 'Unsaved' : !isCalibrated() ? 'Draw the line' : calibrationReady() ? 'Saved' : 'Check the size',
+      text: !hasSource() ? 'Video only' : store.calibrationDirty ? 'Unsaved' : !isCalibrated() ? 'Draw the line' : calibrationReady() ? 'Saved' : 'Check the size',
     },
     process: {
       done: processed && !isActive(state),

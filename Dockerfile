@@ -36,7 +36,7 @@ RUN pip install -r requirements.txt -r requirements/postgres.txt
 
 # Bake in the default models so the first race works without internet. a+rwX lets
 # `docker run --user` / compose APP_UID use the folder too.
-COPY app/core/yolox.py /tmp/yolox.py
+COPY app/extractors/video/yolox.py /tmp/yolox.py
 RUN mkdir -p /models/weights /models/easyocr \
     && python -c "import sys; sys.path.insert(0, '/tmp'); import yolox; yolox.find_weights('yolox_s', '/models/weights')" \
     && python -c "import easyocr; easyocr.Reader(['en'], gpu=False, verbose=False)" \

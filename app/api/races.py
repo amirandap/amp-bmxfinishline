@@ -207,7 +207,7 @@ def get_frame(
     Decoded here because browsers can't play every camera format (iPhone HEVC .MOV).
     """
     import cv2
-    from app.core.linefinder import extract_frame
+    from app.extractors.video.linefinder import extract_frame
 
     race = get_race_or_404(db, race_id)
     wanted = path or race.video_path
@@ -271,7 +271,7 @@ def auto_detect_calibration(
     near-vertical) line segment, and—if ``save=True``—persists it as the race's
     ``finish_line``.
     """
-    from app.core.linefinder import auto_calibrate_from_video
+    from app.extractors.video.linefinder import auto_calibrate_from_video
 
     race = get_race_or_404(db, race_id)
 

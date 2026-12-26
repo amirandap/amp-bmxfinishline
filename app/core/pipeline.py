@@ -316,13 +316,64 @@ class ProcessingPipeline:
         if error is not None:
             self._broadcast({"type": "error", "message": error})
 
-    def _process(self, input_type: str, input_path: str, options: dict, on_ready: Callable | None) -> None:
-        # Lazy imports – keeps API startable without ML deps installed
-        from app.core.ingest import create_source
-        from app.core.detection import Detector
-        from app.core.crossing import CrossingDetector
-        from app.core.burst import BurstBuffer
+    def _new_recorder(self, live: bool, reading_zone: list[list[float]] | None):
         from app.core.recorder import ArrivalRecorder
+
+        return ArrivalRecorder(
+            race_id=self._race_id,
+            run_id=f"run_{time.strftime('%Y%m%d-%H%M%S')}_{uuid.uuid4().hex[:4]}",
+            session_factory=self._session_factory,
+            cfg=self._cfg,
+            reading_zone=reading_zone,
+            live=live,
+            on_arrival=self._on_arrival,
+            on_warning=self._warn,
+            stopping=self._stop_flag,
+            skip_ocr=self._skip_ocr,
+        )
+
+    def _commit_ready(self, on_ready: Callable) -> None:
+        with self._session_factory() as db:
+            on_ready(db)
+            db.commit()
+
+    def _process_photos(self, folder: str, on_ready: Callable | None) -> None:
+        """Photos are candidates already: no video, calibration or detector involved."""
+        from app.extractors.photos import load_candidates
+
+        batch = load_candidates(folder)
+        self._status.total_frames = batch.total
+        self._publish_status()
+        if batch.untimed:
+            self._warn(
+                f"{batch.untimed} of {batch.total} photos have no capture time: the order follows "
+                "the file names and the times are placeholders.", "untimed", 1,
+            )
+        recorder = self._new_recorder(live=False, reading_zone=None)
+        recorder.start()
+        try:
+            for candidate, frames in batch.candidates():
+                if self._stop_flag.is_set():
+                    break
+                if on_ready is not None:
+                    self._commit_ready(on_ready)
+                    on_ready = None
+                recorder.submit(candidate, frames)
+                self._status.frames_processed = candidate.frame_index + 1
+                if time.monotonic() - self._last_publish >= _STATUS_INTERVAL_S:
+                    self._publish_status()
+        finally:
+            recorder.finish()
+
+    def _process(self, input_type: str, input_path: str, options: dict, on_ready: Callable | None) -> None:
+        if input_type == "photos":
+            self._process_photos(input_path, on_ready)
+            return
+        # Lazy imports – keeps API startable without ML deps installed
+        from app.extractors.video.ingest import create_source
+        from app.extractors.video.detection import Detector
+        from app.extractors.video.crossing import CrossingDetector
+        from app.extractors.video.burst import BurstBuffer
 
         cfg = self._cfg
         with self._session_factory() as db:
@@ -365,18 +416,7 @@ class ProcessingPipeline:
             cam_movement = _CameraMovementDetector(
                 cfg.camera.check_interval, cfg.camera.displacement_threshold,
             )
-            recorder = ArrivalRecorder(
-                race_id=self._race_id,
-                run_id=f"run_{time.strftime('%Y%m%d-%H%M%S')}_{uuid.uuid4().hex[:4]}",
-                session_factory=self._session_factory,
-                cfg=cfg,
-                reading_zone=reading_zone,
-                live=source.is_live,
-                on_arrival=self._on_arrival,
-                on_warning=self._warn,
-                stopping=self._stop_flag,
-                skip_ocr=self._skip_ocr,
-            )
+            recorder = self._new_recorder(source.is_live, reading_zone)
             recorder.start()
 
             first_ms: float | None = None
@@ -396,9 +436,7 @@ class ProcessingPipeline:
 
                     frame.detections = detector.detect_and_track(frame.image, roi_polygon)
                     if on_ready is not None:
-                        with self._session_factory() as db:
-                            on_ready(db)
-                            db.commit()
+                        self._commit_ready(on_ready)
                         on_ready = None
                     for ev in crossing_det.update(frame.detections, frame.timestamp_ms, frame.index):
                         burst_buf.trigger(ev)

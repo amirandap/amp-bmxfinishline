@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from statistics import median
 
 from app.core.geometry import has_crossed, side_of_line
-from app.core.types import Detection
+from app.core.types import Candidate as FinishEvent, Detection
 
 logger = logging.getLogger(__name__)
 
@@ -31,22 +31,6 @@ _PAIR_MIN_SHARE = 0.5
 _PAIR_MAX_OFFSET = 0.3
 # Tracker ids are never reused within a run; forget the ones not seen for a while.
 _FORGET_MS = 60_000.0
-
-
-@dataclass
-class FinishEvent:
-    """Represents one rider crossing the finish line."""
-    track_id: int
-    timestamp_ms: float       # sub-frame interpolated when enabled
-    frame_index: int
-    detection: Detection
-    interpolated: bool = False  # True when timestamp was sub-frame refined
-    # The same rider's other track (person for a bicycle, bicycle for a person)
-    partner_id: int | None = None
-    # Earlier ids of these two tracks, from before the tracker lost them
-    former_ids: tuple[int, ...] = ()
-    # False when nobody saw the crossing: the rider was hidden and turned up beyond the line
-    observed: bool = True
 
 
 @dataclass

@@ -21,6 +21,7 @@ from app.api.processing import router as processing_router
 from app.api.arrivals import router as arrivals_router
 from app.api.export import router as export_router
 from app.api.upload import router as upload_router
+from app.api.photos import router as photos_router
 from app.api.ws import manager as ws_manager, router as ws_router
 from app.api.feedback import router as feedback_router
 from app.api.frontend import FRONTEND_DIST, router as frontend_router
@@ -118,6 +119,7 @@ app.include_router(processing_router)
 app.include_router(arrivals_router)
 app.include_router(export_router)
 app.include_router(upload_router)
+app.include_router(photos_router)
 app.include_router(ws_router)
 app.include_router(feedback_router)
 app.include_router(frontend_router)

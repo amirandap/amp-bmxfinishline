@@ -6,19 +6,20 @@ import os
 import shutil
 import threading
 from importlib.util import find_spec
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
-from app.api.common import audit, find_video, get_race_or_404
+from app.api.common import audit, find_video, get_race_or_404, race_dir
 from app.api.feedback import delete_file, drop_feedback_rows
 from app.api.ws import manager
 from app.models import get_db, get_session_factory
 from app.models.tables import Arrival
 from app.schemas import ProcessStartIn, ProcessStatusOut
-from app.core.linefinder import extract_frame
+from app.extractors.video.linefinder import extract_frame
 from app.core.pipeline import get_pipeline, start_pipeline, stop_pipeline
 
 router = APIRouter(prefix="/races/{race_id}/process", tags=["processing"])
@@ -39,6 +40,15 @@ def _check_stream_url(url: str) -> str:
     if not valid:
         raise HTTPException(422, f"Not a stream URL. Use one of: {', '.join(s + '://' for s in _STREAM_SCHEMES)}")
     return url
+
+
+def _check_photo_folder(race_id: str, path: str) -> str:
+    """Only folders uploaded to this race: a run must not read pictures from elsewhere."""
+    uploads = (race_dir(race_id) / "uploads").resolve()
+    folder = Path(path).resolve()
+    if folder.parent != uploads or not folder.is_dir():
+        raise HTTPException(422, "Upload the photos to this race first")
+    return str(folder)
 
 
 def _clear_previous_run(db: Session, race_id: str) -> tuple[int, list[str]]:
@@ -89,6 +99,8 @@ def _replace_previous_run(db: Session, race_id: str) -> None:
 
 def _check_can_run(input_type: str, source: str) -> None:
     """Refuse at once what the run could only report later."""
+    if input_type == "photos":
+        return
     if find_spec("onnxruntime") is None:
         raise HTTPException(503, "The rider detector (onnxruntime) isn't installed, so nothing was deleted")
     if input_type == "file" and extract_frame(source) is None:
@@ -98,10 +110,12 @@ def _check_can_run(input_type: str, source: str) -> None:
 @router.post("/start", response_model=ProcessStatusOut)
 def process_start(race_id: str, body: ProcessStartIn, db: Session = Depends(get_db)):
     race = get_race_or_404(db, race_id)
-    if not race.finish_line or not race.roi_polygon:
+    if body.input_type != "photos" and not (race.finish_line and race.roi_polygon):
         raise HTTPException(400, "Calibration must be set before processing")
 
-    if body.input_type == "file":
+    if body.input_type == "photos":
+        source = _check_photo_folder(race_id, body.input)
+    elif body.input_type == "file":
         source = find_video(body.input)
         if source is None:
             raise HTTPException(422, f"Video file not found on server: {body.input!r}")

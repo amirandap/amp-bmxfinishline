@@ -2,9 +2,9 @@
 
 # 🏁 Finishline
 
-**Open-source photo-finish timing software for BMX and grassroots bike races, from one ordinary camera.**
+**Open-source photo-finish timing software for BMX and grassroots bike races, from finish-line photos.**
 
-Point a phone at the line, upload the clip, and get the finish order with times and plate numbers.<br>
+Upload one photo per participant and get the finish order with times and plate numbers. No photos? Extract them from a video.<br>
 No chips, no mats, no cloud. It runs on your laptop.
 
 [Website](https://amirandap.github.io/amp-bmxfinishline/) · [En español](#-en-español)
@@ -16,7 +16,7 @@ No chips, no mats, no cloud. It runs on your laptop.
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 ![Docker](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)
 
-[Quick start](#-quick-start) · [Race day](#-race-day-in-six-steps) · [How it works](#-how-it-works) · [API](#-api) · [Development](#-development)
+[Quick start](#-quick-start) · [Race day](#-race-day) · [How it works](#-how-it-works) · [API](#-api) · [Development](#-development)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/review-dark.webp">
@@ -27,11 +27,11 @@ No chips, no mats, no cloud. It runs on your laptop.
 
 ## ✨ What you get
 
-- **Order and times:** every rider who crosses the line, timed between frames, with the gap to the winner.
-- **Plate numbers, read for you:** several frames per rider vote on the number. Anything doubtful is marked *Needs review* instead of guessed.
-- **Fast review:** type the plate, press Enter, and the next doubtful rider opens. Step through the frames to settle a close finish.
-- **Full manual control:** reorder, merge duplicates, add a missed rider. Every change is logged.
-- **Your camera's video:** MP4, MOV (including iPhone HEVC), MKV and more, or a live RTMP/RTSP stream.
+- **Photos in, results out:** one JPEG or PNG per participant, ordered by the time each was taken.
+- **Plate numbers suggested:** OCR reads each photo. A number from a single photo is never approved on its own: you confirm it.
+- **Extractors, kept apart:** video files and live RTMP/RTSP streams can be turned into candidate photos, with several frames voting on each plate.
+- **Fast review:** type the plate, press Enter, and the next participant opens.
+- **Full manual control:** reorder, merge duplicates, add a missed participant. Every change is logged.
 - **Results out:** CSV or JSON, on the spot.
 
 ## 🚀 Quick start
@@ -90,16 +90,16 @@ The first line speeds up plate reading, the other two rider detection. Pick the 
 
 </details>
 
-## 🚴 Race day in six steps
+## 🚴 Race day
 
-| | Step | What you do |
-|:-:|---|---|
-| 1 | **Create** | Name the race: *Participants 12 – Final*. |
-| 2 | **Video** | Upload the clip, or enter a stream address. |
-| 3 | **Calibrate** | Check the suggested finish line, or drag it into place. Outline the track to ignore spectators. |
-| 4 | **Process** | Press start. Riders appear as they are found. |
-| 5 | **Review** | Settle the plates marked *Needs review*. |
-| 6 | **Export** | Download the CSV or JSON. |
+1. **Create** the race: *Participants 12 – Final*.
+2. **Add photos**, one per participant. Processing starts by itself.
+3. **Review** the plates.
+4. **Export** the CSV or JSON.
+
+Photos need capture times (EXIF) for real finishing times. Without them the order follows the file names and the times are placeholders.
+
+**Starting from video instead?** Open *Extract them from a video or live stream*, upload the clip, draw the finish line and start processing.
 
 <table>
 <tr>
@@ -137,20 +137,14 @@ These matter more than any setting:
 
 ```mermaid
 flowchart LR
-    V["🎥 Video file<br/>or live stream"] --> D["Detect and track<br/><i>YOLOX, ByteTrack method</i>"]
-    D --> C["Crossing<br/><i>time between frames</i>"]
-    C -->|rider and time, at once| DB[("SQLite or<br/>PostgreSQL")]
-    C --> O["Read the plate<br/><i>EasyOCR, frames vote</i>"]
-    O -->|plate, a moment later| DB
-    DB --> API["FastAPI"]
-    API -->|WebSocket| UI["🖥️ Web UI"]
-    UI -->|corrections| API
+    P["🖼️ Photos"] --> C["Candidates<br/><i>app/extractors</i>"]
+    V["🎥 Video or stream"] -->|detect, track, cross the line| C
+    C --> R["Read the plate and store<br/><i>app/core</i>"]
+    R --> DB[("SQLite or<br/>PostgreSQL")]
+    DB --> UI["🖥️ Web UI"]
 ```
 
-- **Close finishes:** every rider counts, however small the gap. YOLO sees a rider and their bike as two objects, so matching pairs are joined into one crossing.
-- **Timing never waits for reading:** each rider is saved with their time first, and the plate follows. If OCR is slow or fails, you still have the order.
-- **Doubt stays visible:** if two numbers are nearly tied, or one is part of the other (`8` and `88`), the rider goes to review. So does the same number read twice, and a rider who was hidden at the line.
-- **It learns within a race:** confirmed plates become references that give later readings a second opinion.
+A candidate is one participant at the line: a time and one or more photos. `app/core` only deals with candidates and doesn't import any extractor to read them.
 
 ## ⚙️ Configuration
 
@@ -175,6 +169,18 @@ Leave `crossing.cooldown_seconds` at `0`. Any higher value drops riders who fini
 
 Everything the UI does goes through the API. Interactive docs: **http://localhost:8000/docs**
 
+Photos:
+
+```bash
+API=http://localhost:8000
+RACE=$(curl -s --json '{"name": "Participants 12 - Final"}' $API/races | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+FOLDER=$(curl -s -F files=@first.jpg -F files=@second.jpg $API/races/$RACE/photos | python3 -c 'import json,sys; print(json.load(sys.stdin)["path"])')
+curl --json "{\"input_type\": \"photos\", \"input\": \"$FOLDER\"}" $API/races/$RACE/process/start
+curl $API/races/$RACE/export.csv
+```
+
+From video:
+
 ```bash
 API=http://localhost:8000
 RACE=$(curl -s --json '{"name": "Participants 12 - Final"}' $API/races | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
@@ -194,6 +200,7 @@ curl $API/races/$RACE/export.csv
 |---|---|---|
 | `GET` `POST` | `/races` | List, create |
 | `GET` `PATCH` `DELETE` | `/races/{id}` | Read, rename, delete with its files |
+| `POST` | `/races/{id}/photos` | Upload candidate photos |
 | `POST` | `/races/{id}/upload` | Upload a video |
 | `GET` | `/races/{id}/frame?t_ms=0` | One video frame as JPEG |
 | `GET` `POST` | `/races/{id}/calibration` | Read, save |
@@ -227,9 +234,9 @@ curl --json '{"input_type": "rtmp", "input": "rtmp://192.168.1.20/live/finish", 
 
 ## ❓ FAQ
 
-**Can I time a BMX race without transponder chips?** Yes. Finishline reads the finish order, times and plate numbers from video of the finish line. It isn't certified timing equipment, so check the results against your video.
+**Can I time a BMX race without transponder chips?** Yes. Finishline builds the finish order, times and plate numbers from finish-line photos, or from video. It isn't certified timing equipment, so check the results against your video.
 
-**Do I need a special photo-finish camera?** No. A phone or any camera that records video works. 60 fps or more gives closer timing and sharper plates.
+**Do I need a special photo-finish camera?** No. A phone or any camera works. 60 fps or more gives closer timing and sharper plates.
 
 **Does it work without internet?** The Docker image includes the models, so it runs at a track with no connection.
 
@@ -237,7 +244,7 @@ curl --json '{"input_type": "rtmp", "input": "rtmp://192.168.1.20/live/finish", 
 
 ## 🇪🇸 En español
 
-**Finishline es un software open source de cronometraje photo-finish para carreras de BMX y ciclismo de base.** Con el video de una sola cámara entrega el orden de llegada, los tiempos y los dorsales, sin chips, alfombras ni nube. Los dorsales dudosos quedan marcados para revisión humana. Hasta ahora solo se ha probado con clips sintéticos. La interfaz está en inglés; para instalarlo sigue la sección [Quick start](#-quick-start).
+**Finishline es un software open source de cronometraje photo-finish para carreras de BMX y ciclismo de base.** A partir de una foto por participante entrega el orden de llegada, los tiempos y los dorsales, sin chips, alfombras ni nube. Las fotos también se pueden extraer de un video. Los dorsales dudosos quedan marcados para revisión humana. Hasta ahora solo se ha probado con clips sintéticos. La interfaz está en inglés; para instalarlo sigue la sección [Quick start](#-quick-start).
 
 ## 🛠 Development
 
@@ -251,7 +258,8 @@ make help    # everything else
 ```text
 app/
 ├── api/         HTTP and WebSocket endpoints
-├── core/        detection, crossing, OCR and the processing pipeline
+├── core/        processing: candidates, plate OCR, arrivals
+├── extractors/  photos.py, and video/ (detection, tracking, line crossing)
 ├── frontend/    web UI (vanilla JS modules, Vite)
 └── models/      tables and ranking
 migrations/      database schema, applied on startup

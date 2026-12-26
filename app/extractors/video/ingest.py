@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from app.config import RtmpConfig
-from app.core.types import Detection
+from app.core.types import Frame
 
 logger = logging.getLogger(__name__)
 
@@ -28,25 +28,6 @@ _MAX_BACKLOG_BYTES = 1024 ** 3
 _DRAIN_SILENCE_S = 2.0
 # A server hands a new viewer a few seconds of the past.  More than this isn't live.
 _MAX_HEAD_START_S = 15.0
-
-
-class Frame:
-    """Container for a single video frame with timestamp."""
-
-    __slots__ = ("image", "timestamp_ms", "index", "detections")
-
-    def __init__(
-        self,
-        image: np.ndarray,
-        timestamp_ms: float,
-        index: int,
-        detections: list[Detection] | None = None,
-    ):
-        self.image = image
-        self.timestamp_ms = timestamp_ms
-        self.index = index
-        # Tracked objects in this frame; None when the frame was never analysed
-        self.detections = detections
 
 
 class FrameSource(abc.ABC):

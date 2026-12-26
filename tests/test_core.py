@@ -14,10 +14,12 @@ import numpy as np
 import pytest
 
 from app.config import AppConfig, OcrConfig, RtmpConfig
-from app.core import ingest, ocr
-from app.core.burst import BurstBuffer, save_burst
-from app.core.crossing import CrossingDetector, FinishEvent
-from app.core.ingest import FileSource, Frame, RtmpSource
+from app.core import ocr
+from app.extractors.video import ingest
+from app.core.evidence import save_burst
+from app.extractors.video.burst import BurstBuffer
+from app.extractors.video.crossing import CrossingDetector, FinishEvent
+from app.extractors.video.ingest import FileSource, Frame, RtmpSource
 from app.core.geometry import point_in_polygon, side_of_line, has_crossed, bbox_bottom_center
 from app.core.ocr import fuse_readings, _parse_bib
 from app.core.types import Detection
@@ -112,7 +114,7 @@ class TestBboxBottomCenter:
 
 class TestCrossingDetector:
     def test_single_crossing(self):
-        from app.core.crossing import CrossingDetector
+        from app.extractors.video.crossing import CrossingDetector
 
         finish = [[0, 50], [100, 50]]  # horizontal line at y=50
         cd = CrossingDetector(finish, cooldown_seconds=0.0)
@@ -129,7 +131,7 @@ class TestCrossingDetector:
         assert events[0].track_id == 1
 
     def test_no_double_finish(self):
-        from app.core.crossing import CrossingDetector
+        from app.extractors.video.crossing import CrossingDetector
 
         finish = [[0, 50], [100, 50]]
         cd = CrossingDetector(finish, cooldown_seconds=0.0)
@@ -144,7 +146,7 @@ class TestCrossingDetector:
         assert len(events) == 0
 
     def test_cooldown_suppresses(self):
-        from app.core.crossing import CrossingDetector
+        from app.extractors.video.crossing import CrossingDetector
 
         finish = [[0, 50], [100, 50]]
         cd = CrossingDetector(finish, cooldown_seconds=5.0)
@@ -1129,7 +1131,7 @@ def detection(monkeypatch):
             self.calls.append({"size": size, "confidence": confidence})
             return self.found
 
-    import app.core.detection as module
+    import app.extractors.video.detection as module
     monkeypatch.setattr(module, "Yolox", Yolox)
     monkeypatch.setattr(module, "find_weights", lambda model, folder: "x.onnx")
     return module

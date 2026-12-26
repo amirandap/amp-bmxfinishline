@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from app.core.tracking import Tracker, overlap
+from app.extractors.video.tracking import Tracker, overlap
 
 PERSON, BICYCLE = 0, 1
 

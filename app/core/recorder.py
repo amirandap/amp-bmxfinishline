@@ -19,10 +19,11 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.config import AppConfig
-from app.core.burst import save_burst, write_jpeg
-from app.core.crossing import FinishEvent
-from app.core.ingest import Frame
-from app.core.ocr import BibViews, OcrResult, OcrUnavailableError, bib_views, get_ocr_engine, read_bib
+from app.core.evidence import save_burst, write_jpeg
+from app.core.ocr import (
+    BibViews, OcrResult, OcrUnavailableError, bib_views, get_ocr_engine, photo_views, read_bib,
+)
+from app.core.types import Candidate as FinishEvent, Frame
 from app.models.ranking import next_auto_position, ranked_arrivals
 from app.models.tables import Arrival, Race
 
@@ -213,7 +214,7 @@ class ArrivalRecorder:
             fields: dict[str, Any] = {"status": "NEEDS_REVIEW"}
             if not last_attempt:  # perhaps one of the extras is what the database rejects
                 fields.update(
-                    bbox=[round(float(v), 1) for v in (det.x1, det.y1, det.x2, det.y2)],
+                    bbox=None if det is None else [round(float(v), 1) for v in (det.x1, det.y1, det.x2, det.y2)],
                     confidence=0.0, candidates=[],
                 )
             arrival = self._insert(db, event, fields)
@@ -266,8 +267,11 @@ class ArrivalRecorder:
 
         if self._ocr_state == "unavailable" or self._skip_ocr.is_set():
             return
-        other_ids = tuple(i for i in (event.partner_id, *event.former_ids) if i is not None)
-        views = bib_views(frames, event.detection, self._reading_zone, event.frame_index, other_ids)
+        if event.detection is None:
+            views = photo_views(frames)
+        else:
+            other_ids = tuple(i for i in (event.partner_id, *event.former_ids) if i is not None)
+            views = bib_views(frames, event.detection, self._reading_zone, event.frame_index, other_ids)
         self._queue_for_reading(_Unread(event, job.row_id, views, burst_dir))
 
     def _queue_for_reading(self, item: _Unread) -> None:
@@ -416,6 +420,8 @@ class ArrivalRecorder:
             and ocr.confidence >= self._cfg.ocr.confidence_threshold
             # Nobody saw this rider cross: a person has to look at the time as well
             and item.event.observed
+            # A single uploaded photo can't confirm its own number
+            and item.event.detection is not None
         )
         fields: dict[str, Any] = {"bib": ocr.bib, "confidence": ocr.confidence}
         if not minimal:

@@ -53,7 +53,7 @@ demo: $(VENV)/.ready ## Make a sample race clip in data/demo_race.mp4
 	$(BIN)/python scripts/make_demo_clip.py
 
 onnx: $(VENV)/.ready ## Download yolox_tiny.onnx for demo.html
-	$(BIN)/python -c 'from app.core.yolox import find_weights; print(find_weights("yolox_tiny", "."))'
+	$(BIN)/python -c 'from app.extractors.video.yolox import find_weights; print(find_weights("yolox_tiny", "."))'
 
 docker: ## Build and run in Docker with SQLite
 	docker compose up --build

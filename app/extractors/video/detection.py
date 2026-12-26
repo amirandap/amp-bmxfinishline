@@ -9,9 +9,9 @@ import numpy as np
 
 from app.config import AppConfig
 from app.core.geometry import distance_outside, polygon_mask
-from app.core.tracking import Tracker
+from app.extractors.video.tracking import Tracker
 from app.core.types import Detection
-from app.core.yolox import Yolox, find_weights
+from app.extractors.video.yolox import Yolox, find_weights
 
 logger = logging.getLogger(__name__)
 
